@@ -77,6 +77,41 @@ static void Portable(DirectoryInfo fixture)
         Reject<IOException>(() => ReFS.CloneDirectory(source.FullName, warm, physical));
         Check(!Directory.Exists(warm) && Directory.Exists(nested.FullName), "failed tree copy removes its own partial output only");
     }
+
+    // Parallel flat-directory chunk stealing (>64 files in one directory) + PreserveTimestamps=false.
+    var flatSrc = fixture.CreateSubdirectory("flat-src");
+    for (int i = 0; i < 200; i++) File.WriteAllBytes(Path.Combine(flatSrc.FullName, $"f{i}.bin"), new byte[i % 17 + 1]);
+    string flatDst = Path.Combine(fixture.FullName, "flat-dst");
+    var flatRep = ReFS.CloneDirectory(flatSrc.FullName, flatDst, physical with { PreserveTimestamps = false, MaxParallelism = 4 });
+    Check(flatRep.Files == 200 && Directory.GetFiles(flatDst).Length == 200, "flat directory chunk-stealing clones all files");
+    Reject<ArgumentOutOfRangeException>(() => ReFS.CloneDirectory(flatSrc.FullName, Path.Combine(fixture.FullName, "bad-buf"), physical with { CopyBufferBytes = 512 }));
+
+    // DeleteDirectory handles read-only files and does not follow external junctions.
+    var roFile = Path.Combine(flatDst, "f0.bin");
+    File.SetAttributes(roFile, File.GetAttributes(roFile) | FileAttributes.ReadOnly);
+    var externalKeep = Path.Combine(fixture.FullName, "outside", "keep-delete-test.txt");
+    File.WriteAllText(externalKeep, "safe");
+    DirectoryLink(Path.Combine(flatDst, "ext-link"), Path.Combine(fixture.FullName, "outside"));
+    ReFS.DeleteDirectory(flatDst, maxParallelism: 4);
+    Check(!Directory.Exists(flatDst) && File.ReadAllText(externalKeep) == "safe", "DeleteDirectory removes read-only files without following external links");
+
+    // SyncDirectory: initial mirror, no-op re-sync, incremental update + stale deletion without touching external links.
+    string syncDst = Path.Combine(fixture.FullName, "sync-dst");
+    var s1 = ReFS.SyncDirectory(source.FullName, syncDst, physical);
+    Check(s1.Files == 2 && s1.UnchangedFiles == 0 && s1.DeletedFiles == 0, "SyncDirectory creates missing destination");
+    var s2 = ReFS.SyncDirectory(source.FullName, syncDst, physical);
+    Check(s2.Files == 0 && s2.UnchangedFiles == 2 && s2.UnchangedLinks == (OperatingSystem.IsWindows() ? 2 : 3) && s2.CopiedBytes == 0, "SyncDirectory skips unchanged files and links");
+    File.WriteAllText(Path.Combine(syncDst, "stale.txt"), "remove me");
+    Directory.CreateDirectory(Path.Combine(syncDst, "stale-dir"));
+    File.WriteAllText(Path.Combine(syncDst, "stale-dir", "old.txt"), "remove me too");
+    File.WriteAllBytes(Path.Combine(syncDst, nested.Name, "data.bin"), [1, 2, 3]);
+    var s3 = ReFS.SyncDirectory(source.FullName, syncDst, physical);
+    Check(s3.Files == 1 && s3.UnchangedFiles == 1 && s3.DeletedFiles == 1 && s3.DeletedDirectories == 1 &&
+          File.ReadAllBytes(Path.Combine(syncDst, nested.Name, "data.bin")).SequenceEqual(bytes) &&
+          !File.Exists(Path.Combine(syncDst, "stale.txt")) && !Directory.Exists(Path.Combine(syncDst, "stale-dir")) &&
+          File.ReadAllText(externalKeep) == "safe",
+        "SyncDirectory updates changed files and removes stale entries safely");
+    ReFS.DeleteDirectory(syncDst);
 }
 
 static void NativeClones(DirectoryInfo root, DirectoryInfo other, VolumeCapabilities caps, bool quota)
@@ -95,6 +130,20 @@ static void NativeClones(DirectoryInfo root, DirectoryInfo other, VolumeCapabili
         var copy = ReFS.CloneFile(source, cross);
         Check(!copy.UsedBlockCloning && copy.CopiedBytes == bytes.Length && File.ReadAllBytes(cross).SequenceEqual(bytes), "cross-volume fallback is a real copy");
     }
+    // Native ReFS SyncDirectory: unchanged skipped, changed file block-cloned!
+    var syncSrc = root.CreateSubdirectory("sync-src");
+    var keepFile = Path.Combine(syncSrc.FullName, "keep.bin");
+    var modFile = Path.Combine(syncSrc.FullName, "mod.bin");
+    File.WriteAllBytes(keepFile, bytes); File.WriteAllBytes(modFile, bytes);
+    var syncDst = Path.Combine(root.FullName, "sync-dst");
+    var r1 = ReFS.SyncDirectory(syncSrc.FullName, syncDst, strict);
+    Check(r1.Files == 2 && r1.UsedBlockCloning && r1.ClonedBytes == 4L * caps.ClusterBytes, "native ReFS SyncDirectory initial clone uses block cloning");
+    File.WriteAllBytes(Path.Combine(syncDst, "mod.bin"), new byte[10]); // Corrupt size -> must re-clone mod.bin only
+    var r2 = ReFS.SyncDirectory(syncSrc.FullName, syncDst, strict);
+    Check(r2.Files == 1 && r2.UnchangedFiles == 1 && r2.ClonedBytes == 2L * caps.ClusterBytes && File.ReadAllBytes(Path.Combine(syncDst, "mod.bin")).SequenceEqual(bytes),
+        "native ReFS SyncDirectory skips unchanged file and block-clones changed file");
+    ReFS.DeleteDirectory(syncDst);
+    ReFS.DeleteDirectory(syncSrc.FullName);
     if (quota)
     {
         long limits = 0;
