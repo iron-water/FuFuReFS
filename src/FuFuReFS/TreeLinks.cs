@@ -124,11 +124,18 @@ public static partial class ReFS
 
     internal static void DeleteTreeCore(string root, int workers, CancellationToken ct)
     {
-        if (!Directory.Exists(root) && !File.Exists(root)) return;
-        if (File.GetAttributes(root).HasFlag(FileAttributes.ReparsePoint))
+        FileAttributes attrs;
+        try { attrs = File.GetAttributes(root); }
+        catch (FileNotFoundException) { return; }
+        catch (DirectoryNotFoundException) { return; }
+        if (attrs.HasFlag(FileAttributes.ReparsePoint))
         {
-            if (OperatingSystem.IsWindows()) Native.DeleteEntryWindows(Native.LongPath(root), true);
-            else Directory.Delete(root);
+            DeleteSingleEntry(root, attrs.HasFlag(FileAttributes.Directory));
+            return;
+        }
+        if (!attrs.HasFlag(FileAttributes.Directory))
+        {
+            DeleteSingleEntry(root, isDirectory: false);
             return;
         }
 
