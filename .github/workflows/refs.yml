@@ -1,0 +1,56 @@
+# Native ReFS coverage on a self-hosted Windows runner.
+#
+# Security: this workflow is intentionally never triggered by pull_request or
+# pull_request_target, so fork code cannot execute on the self-hosted runner.
+# It is limited to pushes to main and explicit manual dispatches, and it stays
+# skipped until an existing ReFS root is configured through the repository
+# variable FUFUREFS_REFS_ROOT or the refs_root dispatch input.
+#
+# The configured root must be a dedicated local ReFS directory. scripts/ci/
+# Resolve-RefsRoot.ps1 rejects the system volume, UNC paths and non-ReFS
+# volumes; it never formats, mounts or provisions anything.
+name: Test ReFS
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      refs_root:
+        description: 'Existing directory on a real ReFS volume; overrides the FUFUREFS_REFS_ROOT repository variable.'
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  native:
+    if: ${{ (inputs.refs_root || vars.FUFUREFS_REFS_ROOT) != '' }}
+    runs-on: [self-hosted, windows, refs]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - name: Verify the configured ReFS root
+        id: refs
+        env:
+          FUFUREFS_REFS_ROOT: ${{ inputs.refs_root || vars.FUFUREFS_REFS_ROOT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = & ./scripts/ci/Resolve-RefsRoot.ps1 -Path $env:FUFUREFS_REFS_ROOT
+          if (!$root) { throw 'ReFS root verification produced no path.' }
+          "root=$root" >> $env:GITHUB_OUTPUT
+      - run: dotnet build FuFuReFS.sln -c Release -warnaserror
+      - name: Native clone, sync and tracking tests
+        env:
+          FUFUREFS_REFS_ROOT: ${{ steps.refs.outputs.root }}
+        run: dotnet run --project tests/FuFuReFS.Tests --no-build -c Release -- --refs $env:FUFUREFS_REFS_ROOT
+      - name: Store generation and checkpoint tests
+        env:
+          FUFUREFS_REFS_ROOT: ${{ steps.refs.outputs.root }}
+        run: dotnet run --project tests/FuFuReFS.Store.Tests --no-build -c Release -- --refs $env:FUFUREFS_REFS_ROOT

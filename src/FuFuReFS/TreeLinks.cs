@@ -5,7 +5,7 @@ namespace FuFuReFS;
 
 public static partial class ReFS
 {
-    private static readonly EnumerationOptions AllEntries = new()
+    internal static readonly EnumerationOptions AllEntries = new()
     {
         AttributesToSkip = 0,
         IgnoreInaccessible = false,
@@ -267,10 +267,10 @@ public static partial class ReFS
         return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
     }
 
-    private static bool Within(string path, string root) => Path.GetRelativePath(root, path) is var rel &&
+    internal static bool Within(string path, string root) => Path.GetRelativePath(root, path) is var rel &&
         !Path.IsPathRooted(rel) && rel != ".." && !rel.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
 
-    private static void NoLinks(string path)
+    internal static void NoLinks(string path)
     {
         for (string? p = path; p != null; p = Path.GetDirectoryName(p))
             if (File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("Root paths must not pass through links: " + p);

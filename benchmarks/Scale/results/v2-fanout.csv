@@ -1,0 +1,4 @@
+mode,files,bytes,width,workers,round,stage,ms,allocated,scanned,compared,records,incremental,copied,cloned,creationMs,timestampMs,enumMs,copyMs,cloneMs
+fanout,10000,1024,100,8,-1,seed,1168.7515,4137336,,,,,,,,,,,
+fanout,10000,1024,100,8,1,eight,7102.7790,43588328,,,,,,,,,,,
+fanout,10000,1024,100,8,2,eight,7066.8343,42057912,,,,,,,,,,,

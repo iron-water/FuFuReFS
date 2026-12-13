@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>0.2.0</Version>
+    <Authors>iron-water</Authors>
+    <Description>Local versioned workspace snapshots, incremental checkpoints and branch publication on top of FuFuReFS.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/iron-water/FuFuReFS</RepositoryUrl>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../FuFuReFS/FuFuReFS.csproj" />
+    <None Include="../../docs/FuFuReFS-分代工作区.md" Pack="true" PackagePath="README.md" Condition="Exists('../../docs/FuFuReFS-分代工作区.md')" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" Condition="!Exists('../../docs/FuFuReFS-分代工作区.md')" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+</Project>

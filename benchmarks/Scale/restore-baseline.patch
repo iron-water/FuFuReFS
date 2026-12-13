@@ -1,0 +1,1838 @@
+diff --git optimized/ChangeJournal.cs original/ChangeJournal.cs
+index f397bae..4b9cb30 100644
+--- optimized/ChangeJournal.cs
++++ original/ChangeJournal.cs
+@@ -1,4 +1,3 @@
+-using System.Buffers;
+ using System.ComponentModel;
+ using System.Runtime.InteropServices;
+ using Microsoft.Win32.SafeHandles;
+@@ -24,27 +23,21 @@ public static partial class ReFS
+     {
+         using var journal = new ChangeJournal(Full(path));
+         var records = new List<UsnChange>();
+-        try { journal.Read(since, (change, _) => records.Add(change), cancellationToken); }
+-        catch (JournalGapException e) { throw new InvalidDataException(e.Message, e); }
++        journal.Read(since, records.Add, cancellationToken);
+         return new(journal.Cursor, records.AsReadOnly());
+     }
+ }
+
+-internal sealed class JournalGapException(string message) : IOException(message);
+-
+ internal sealed class ChangeJournal : IDisposable
+ {
+-    private const uint QueryJournal = 0x900f4, ReadJournal = 0x900bb, ReadUnprivileged = 0x903ab;
+-    private readonly SafeFileHandle? namedHandle;
+-    internal bool HasNames => namedHandle != null;
++    private const uint QueryJournal = 0x900f4, ReadUnprivileged = 0x903ab;
+     private readonly SafeFileHandle handle;
+     private readonly long oldest;
+     internal UsnCursor Cursor { get; }
+
+-    internal ChangeJournal(string path) : this(ReFS.Probe(path)) { }
+-
+-    internal ChangeJournal(VolumeCapabilities volume, bool tryNames = false)
++    internal ChangeJournal(string path)
+     {
++        var volume = ReFS.Probe(path);
+         if (!OperatingSystem.IsWindows() || volume.FileSystem != "ReFS" || volume.VolumeId == null)
+             throw new NotSupportedException("USN tracking requires a Windows ReFS volume.");
+         // Open the root directory, not the raw volume. No GENERIC_READ privilege is required.
+@@ -56,33 +49,19 @@ internal sealed class ChangeJournal : IDisposable
+             if (Control(QueryJournal, null, q) < 32) throw new InvalidDataException("Incomplete USN journal header.");
+             oldest = Math.Max(BitConverter.ToInt64(q, 8), BitConverter.ToInt64(q, 24));
+             Cursor = new(volume.VolumeId, BitConverter.ToUInt64(q), BitConverter.ToInt64(q, 16));
+-            if (tryNames)
+-            {
+-                // Opening the volume without the trailing slash is optional. The default reader needs no elevation.
+-                var raw = CreateFileW(volume.VolumeId.TrimEnd('\\'), 0x80000000, 7, 0, 3, 0, 0);
+-                if (raw.IsInvalid) raw.Dispose();
+-                else namedHandle = raw;
+-            }
+         }
+         catch { handle.Dispose(); throw; }
+     }
+
+-    internal int Read(UsnCursor since, Action<UsnChange, string?> visit, CancellationToken ct)
++    internal int Read(UsnCursor since, Action<UsnChange> visit, CancellationToken ct)
+     {
+         ct.ThrowIfCancellationRequested();
+         if (since.VolumeId != Cursor.VolumeId || since.JournalId != Cursor.JournalId ||
+             since.NextUsn < oldest || since.NextUsn > Cursor.NextUsn)
+-            throw new JournalGapException("USN cursor lost continuity.");
++            throw new InvalidDataException("USN cursor lost continuity.");
+         long at = since.NextUsn;
+         if (at == Cursor.NextUsn) return 0;
+-        byte[] output = ArrayPool<byte>.Shared.Rent(65536);
+-        try { return ReadPages(at, visit, output, ct); }
+-        finally { ArrayPool<byte>.Shared.Return(output); }
+-    }
+-
+-    private int ReadPages(long at, Action<UsnChange, string?> visit, byte[] output, CancellationToken ct)
+-    {
+-        byte[] input = new byte[48];
++        byte[] input = new byte[48], output = new byte[65536];
+         Array.Fill(input, (byte)0xff, 8, 4);
+         BitConverter.TryWriteBytes(input.AsSpan(32), Cursor.JournalId);
+         input[40] = 2;
+@@ -92,7 +71,7 @@ internal sealed class ChangeJournal : IDisposable
+         {
+             ct.ThrowIfCancellationRequested();
+             BitConverter.TryWriteBytes(input, at);
+-            int size = Control(HasNames ? ReadJournal : ReadUnprivileged, input, output);
++            int size = Control(ReadUnprivileged, input, output);
+             if (size < 8 || BitConverter.ToInt64(output) <= at) throw new InvalidDataException("USN read did not advance.");
+             for (int pos = 8, length; pos < size; pos += length)
+             {
+@@ -101,38 +80,20 @@ internal sealed class ChangeJournal : IDisposable
+                 length = BitConverter.ToInt32(output, pos);
+                 if (length < 76 || length > size - pos) throw new InvalidDataException("Invalid USN record length.");
+                 if (BitConverter.ToInt64(output, pos + 40) >= Cursor.NextUsn) return count;
+-                if (++count > 1_000_000) throw new JournalGapException("USN batch exceeds the scan budget.");
+-                uint reason = BitConverter.ToUInt32(output, pos + 56);
+-                string? name = null;
+-                if (HasNames && (reason & NamespaceChange) != 0)
+-                {
+-                    int bytes = BitConverter.ToUInt16(output, pos + 72), offset = BitConverter.ToUInt16(output, pos + 74);
+-                    if (bytes > 0 && (bytes & 1) == 0 && offset >= 76 && offset <= length - bytes)
+-                    {
+-                        var chars = MemoryMarshal.Cast<byte, char>(output.AsSpan(pos + offset, bytes));
+-                        if (chars.IndexOfAny('\\', '/', ':') < 0 && !chars.Contains('\0') && chars[^1] is not ('.' or ' '))
+-                            name = new string(chars);
+-                    }
+-                }
++                if (++count > 1_000_000) throw new InvalidDataException("USN batch exceeds the scan budget.");
+                 visit(new(new Guid(output.AsSpan(pos + 8, 16)), new Guid(output.AsSpan(pos + 24, 16)),
+-                    reason, (FileAttributes)BitConverter.ToUInt32(output, pos + 68)), name);
++                    BitConverter.ToUInt32(output, pos + 56), (FileAttributes)BitConverter.ToUInt32(output, pos + 68)));
+             }
+             at = BitConverter.ToInt64(output);
+         }
+         return count;
+     }
+
+-    internal const uint NamespaceChange = 0x100 | 0x200 | 0x1000 | 0x2000;
+-
+-    public void Dispose()
+-    {
+-        namedHandle?.Dispose();
+-        handle.Dispose();
+-    }
++    public void Dispose() => handle.Dispose();
+
+     private int Control(uint code, byte[]? request, byte[] data)
+     {
+-        if (!DeviceIoControl(code == ReadJournal ? namedHandle! : handle, code, request, request?.Length ?? 0, data, data.Length, out int used, 0))
++        if (!DeviceIoControl(handle, code, request, request?.Length ?? 0, data, data.Length, out int used, 0))
+             throw new Win32Exception();
+         return used;
+     }
+diff --git optimized/CloneOptions.cs original/CloneOptions.cs
+index 8dbb934..0f1aef6 100644
+--- optimized/CloneOptions.cs
++++ original/CloneOptions.cs
+@@ -2,35 +2,6 @@ namespace FuFuReFS;
+
+ public enum CloneMode { Auto, RequireBlockClone, PhysicalCopy }
+
+-/// <summary>
+-/// Three-way policy for one source entry of CloneDirectory. Track and SnapshotOnly both materialize the entry so it
+-/// can be restored; SnapshotOnly additionally marks it in the manifest for callers whose ordinary diff ignores it.
+-/// Exclude skips the entry before anything is copied or recorded (a directory prunes its whole subtree).
+-/// </summary>
+-public enum EntryPolicy
+-{
+-    /// <summary>Copy the entry into the destination and record it in the manifest sink.</summary>
+-    Track,
+-    /// <summary>Copy the entry like Track, but mark it SnapshotOnly in the manifest; ordinary diffs ignore it.</summary>
+-    SnapshotOnly,
+-    /// <summary>Skip the entry completely. Directories are pruned and nothing is recorded.</summary>
+-    Exclude
+-}
+-
+-/// <summary>How SyncDirectory decides that a destination entry can be skipped.</summary>
+-public enum SyncCompareMode
+-{
+-    /// <summary>Skip regular files whose length and last-write time match the source (the historic fast path).</summary>
+-    Metadata,
+-    /// <summary>Read both files and compare bytes before skipping, like <see cref="CloneOptions.VerifyContents"/>.</summary>
+-    Contents,
+-    /// <summary>
+-    /// Skip only when the live destination identity still matches <see cref="CloneOptions.KnownDestination"/>;
+-    /// a changed or missing identity forces a copy instead of trusting destination metadata alone.
+-    /// </summary>
+-    FileId
+-}
+-
+ // Optional logical roots for copying a subtree or publishing a staged tree under its final name.
+ public sealed record LinkMapping(string SourceRoot, string DestinationRoot);
+
+@@ -51,26 +22,6 @@ public sealed record CloneOptions
+     /// <summary>Excluded subtrees are never opened. Exclusion takes precedence over inclusion.</summary>
+     public IReadOnlyList<string> Exclude { get; init; } = [];
+     internal bool Filtered => Include.Count != 0 || Exclude.Count != 0;
+-    /// <summary>
+-    /// Per-entry policy for CloneDirectory. Called with the source-relative path (platform separators); null tracks
+-    /// everything. Exclude prunes the entry and its subtree; SnapshotOnly materializes the entry like Track but marks
+-    /// it in <see cref="ManifestSink"/>, and <see cref="TreeManifest.Compare"/> ignores marked paths.
+-    /// </summary>
+-    public Func<string, EntryPolicy>? Policy { get; init; }
+-    /// <summary>
+-    /// Receives every tracked and snapshot-only source entry while CloneDirectory enumerates, avoiding a second
+-    /// namespace walk. Not valid for CloneFile or SyncDirectory. Discard the sink when the clone fails.
+-    /// </summary>
+-    public IManifestSink? ManifestSink { get; init; }
+-    /// <summary>Destination comparison mode for SyncDirectory (default <see cref="SyncCompareMode.Metadata"/>).</summary>
+-    public SyncCompareMode SyncCompare { get; init; } = SyncCompareMode.Metadata;
+-    /// <summary>
+-    /// A previously captured manifest of the current destination tree for <see cref="SyncCompareMode.FileId"/>.
+-    /// Entries absent from it, or whose identity/metadata no longer match, are copied from the source.
+-    /// </summary>
+-    public TreeManifest? KnownDestination { get; init; }
+-    internal bool CompareContents => VerifyContents || SyncCompare == SyncCompareMode.Contents;
+-    internal bool CompareFileId => SyncCompare == SyncCompareMode.FileId;
+     public int MaxParallelism { get; init; } = Math.Min(Environment.ProcessorCount, 8);
+     public LinkMapping? Links { get; init; }
+     /// <summary>Preserve source file last-write timestamps (default true). Set false for ephemeral copies where mtime is unused.</summary>
+@@ -84,8 +35,6 @@ public readonly record struct CloneReport(long Files, long Directories, long Lin
+ {
+     public long Rotations { get; init; }
+     public long RotationBytes { get; init; }
+-    /// <summary>Source entries recorded through <see cref="CloneOptions.ManifestSink"/> with policy SnapshotOnly.</summary>
+-    public long SnapshotEntries { get; init; }
+     public bool UsedBlockCloning => ClonedBytes > 0;
+     public OperationTimings? Timings { get; init; }
+ }
+diff --git optimized/ContentStore.cs original/ContentStore.cs
+index 03c3fa5..bda56a3 100644
+--- optimized/ContentStore.cs
++++ original/ContentStore.cs
+@@ -44,7 +44,27 @@ public sealed class ContentStore
+         ReFS.ValidateNonOverlapping(source, root);
+         using var guard = Enter(cancellationToken);
+         var tree = ReFS.CaptureManifest(source, hashContents: true, cancellationToken);
+-        ReFS.PublishBlobs(source, objects, tree, Blob, cancellationToken);
++        foreach (var item in tree.Entries.Where(x => x.Kind == EntryKind.File).DistinctBy(x => x.Sha256))
++        {
++            cancellationToken.ThrowIfCancellationRequested();
++            string blob = Blob(item.Sha256!);
++            if (File.Exists(blob))
++            {
++                ReFS.NoLinks(blob);
++                if (new FileInfo(blob).Length != item.Length) throw new InvalidDataException("Corrupt blob: " + item.Sha256);
++                continue;
++            }
++            ReFS.PrivateDirectory(Path.GetDirectoryName(blob)!);
++            string stage = blob + ".pending";
++            File.Delete(stage);
++            try
++            {
++                ReFS.CloneFile(Path.Combine(source, item.RelativePath), stage, cancellationToken: cancellationToken);
++                if (ReFS.HashFile(stage, cancellationToken) != item.Sha256) throw new IOException("Source changed during import.");
++                File.Move(stage, blob);
++            }
++            finally { File.Delete(stage); }
++        }
+         cancellationToken.ThrowIfCancellationRequested();
+         string path = ManifestPath(tree.RootHash);
+         if (!File.Exists(path)) AtomicFiles.Write(path, tree.Save, overwrite: false);
+@@ -56,92 +76,12 @@ public sealed class ContentStore
+     public CloneReport Materialize(string id, string destination, CloneOptions? options = null, CancellationToken cancellationToken = default)
+     {
+         using var guard = Enter(cancellationToken);
+-        return Restore(ReadManifest(id), destination, options, cancellationToken);
+-    }
+-
+-    private CloneReport Restore(TreeManifest manifest, string destination, CloneOptions? options, CancellationToken cancellationToken)
+-    {
++        var manifest = ReadManifest(id);
+         var uses = ReadUses();
+         return ReFS.RestoreManifest(root, destination, manifest, Blob, options, uses, threshold,
+             () => SaveUses(uses), cancellationToken);
+     }
+
+-    /// <summary>Opens a verified manifest once for repeated reads and filtered materializations. Retain the ID while using the view.</summary>
+-    public TreeView OpenTree(string id, CancellationToken cancellationToken = default)
+-    {
+-        using var guard = Enter(cancellationToken);
+-        return new TreeView(this, ReadManifest(id));
+-    }
+-
+-    public sealed class TreeView
+-    {
+-        private readonly ContentStore store;
+-        public TreeManifest Manifest { get; }
+-        internal TreeView(ContentStore store, TreeManifest tree) => (this.store, Manifest) = (store, tree);
+-
+-        private void CheckRetained()
+-        {
+-            if (!File.Exists(store.ManifestPath(Manifest.RootHash))) throw new FileNotFoundException("The manifest was retired.");
+-        }
+-
+-        /// <summary>Reads regular files directly. Links are metadata and are never followed.</summary>
+-        public Stream OpenRead(string relativePath, CancellationToken cancellationToken = default)
+-        {
+-            cancellationToken.ThrowIfCancellationRequested();
+-            var entry = Manifest.GetEntry(relativePath);
+-            if (entry is not { Kind: EntryKind.File }) throw new FileNotFoundException("Expected a regular file in this manifest.", relativePath);
+-            CheckRetained();
+-            string path = store.Blob(entry.Sha256!);
+-            ReFS.NoLinks(path);
+-            // A concurrent GC may unlink the name. The open handle still owns the bytes until disposal.
+-            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+-        }
+-
+-        public CloneReport Materialize(string destination, CloneOptions? options = null, CancellationToken cancellationToken = default)
+-        {
+-            using var guard = store.Enter(cancellationToken);
+-            CheckRetained();
+-            return store.Restore(Manifest, destination, options, cancellationToken);
+-        }
+-    }
+-
+-    /// <summary>Revalidates the manifest and hashes each referenced blob and any live rotation replica.</summary>
+-    public long Verify(string id, CancellationToken cancellationToken = default)
+-    {
+-        using var guard = Enter(cancellationToken);
+-        var tree = ReadManifest(id);
+-        long verified = 0;
+-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken };
+-        var unique = tree.Entries.Where(x => x.Kind == EntryKind.File).DistinctBy(x => x.Sha256);
+-        try
+-        {
+-            Parallel.ForEach(unique.GroupBy(e => e.Sha256![..2]), parallel, shard =>
+-            {
+-                ReFS.NoLinks(Path.Combine(objects, shard.Key));
+-                foreach (var item in shard)
+-                {
+-                    cancellationToken.ThrowIfCancellationRequested();
+-                    string path = Blob(item.Sha256!);
+-                    Check(path);
+-                    if (File.Exists(path + ".replica")) Check(path + ".replica");
+-                    Interlocked.Increment(ref verified);
+-                    void Check(string file)
+-                    {
+-                        var info = new FileInfo(file);
+-                        if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.Length != item.Length ||
+-                            ReFS.HashFile(file, cancellationToken) != item.Sha256)
+-                            throw new InvalidDataException("Blob failed integrity check: " + item.Sha256);
+-                    }
+-                }
+-            });
+-        }
+-        catch (AggregateException ex) when (ex.InnerExceptions.Count == 1)
+-        {
+-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException!).Throw();
+-        }
+-        return verified;
+-    }
+-
+     public void Remove(string id, CancellationToken cancellationToken = default)
+     {
+         using var guard = Enter(cancellationToken);
+@@ -163,8 +103,7 @@ public sealed class ContentStore
+         var uses = ReadUses();
+         long removed = 0;
+         ReFS.NoLinks(objects);
+-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken };
+-        Parallel.ForEach(Directory.EnumerateDirectories(objects), parallel, shard =>
++        foreach (string shard in Directory.EnumerateDirectories(objects))
+         {
+             ReFS.NoLinks(shard);
+             foreach (string path in Directory.EnumerateFiles(shard))
+@@ -173,12 +112,12 @@ public sealed class ContentStore
+                 string name = Path.GetFileName(path);
+                 if (name.EndsWith(".pending", StringComparison.Ordinal)) { File.Delete(path); continue; }
+                 if (!ReFS.IsDigest(name) || live.ContainsKey(name)) continue;
+-                if (File.Exists(path + ".replica")) File.Delete(path + ".replica");
++                File.Delete(path + ".replica");
+                 File.Delete(path);
+                 uses.TryRemove(name, out _);
+-                Interlocked.Increment(ref removed);
++                removed++;
+             }
+-        });
++        }
+         if (removed != 0) SaveUses(uses);
+         return removed;
+     }
+@@ -211,67 +150,20 @@ public sealed class ContentStore
+         if (!File.Exists(counters)) return new();
+         ReFS.NoLinks(counters);
+         using var stream = File.OpenRead(counters);
+-        var values = JsonSerializer.Deserialize<ConcurrentDictionary<string, int>>(stream);
+-        if (values == null || values.Any(p => p.Value < 0 || !ReFS.IsDigest(p.Key)))
+-            throw new InvalidDataException("Invalid rotation counters.");
+-        return values;
++        return JsonSerializer.Deserialize<ConcurrentDictionary<string, int>>(stream) ?? throw new InvalidDataException("Invalid rotation counters.");
+     }
+     private void SaveUses(ConcurrentDictionary<string, int> values) => AtomicFiles.Write(counters, s => JsonSerializer.Serialize(s, values));
+ }
+
+ public static partial class ReFS
+ {
+-    internal static void PublishBlobs(string source, string objects, TreeManifest tree, Func<string, string> blobPath, CancellationToken ct)
+-    {
+-        var options = new CloneOptions { PreserveTimestamps = false };
+-        uint cluster = Cluster(source, Path.Combine(objects, "blob"), options.Mode);
+-        var unique = tree.Entries.Where(e => e.Kind == EntryKind.File).DistinctBy(e => e.Sha256);
+-        var parallel = new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = options.MaxParallelism };
+-        // A single writer owns each shard. Check all ancestors once, then use create-new on each staged object.
+-        Parallel.ForEach(unique.GroupBy(e => e.Sha256![..2]), parallel, shard =>
+-        {
+-            PrivateDirectory(Path.Combine(objects, shard.Key));
+-            byte[]? buffer = null;
+-            var local = new Totals();
+-            try
+-            {
+-                foreach (var item in shard)
+-                {
+-                    ct.ThrowIfCancellationRequested();
+-                    string blob = blobPath(item.Sha256!);
+-                    var existing = new FileInfo(blob);
+-                    if (existing.Exists)
+-                    {
+-                        if (existing.Attributes.HasFlag(FileAttributes.ReparsePoint) || existing.Length != item.Length)
+-                            throw new InvalidDataException("Corrupt blob: " + item.Sha256);
+-                        continue;
+-                    }
+-                    string from = Path.Combine(source, item.RelativePath), stage = blob + ".pending";
+-                    if (File.Exists(stage)) File.Delete(stage);
+-                    bool win = OperatingSystem.IsWindows();
+-                    var meta = new FileMeta(win ? Native.LongPath(from) : from, win ? Native.LongPath(stage) : stage,
+-                        item.Length, 0, default, win && File.GetAttributes(from).HasFlag(FileAttributes.SparseFile));
+-                    CopyEntry(meta, cluster, options, ref buffer, local, ct);
+-                    try
+-                    {
+-                        if (HashFile(stage, ct) != item.Sha256) throw new IOException("Source changed during import.");
+-                        File.Move(stage, blob);
+-                    }
+-                    catch { File.Delete(stage); throw; }
+-                }
+-            }
+-            finally { if (buffer != null) ArrayPool<byte>.Shared.Return(buffer); }
+-        });
+-    }
+-
+     internal static CloneReport RestoreManifest(string root, string destination, TreeManifest tree, Func<string, string> blobPath,
+         CloneOptions? options, ConcurrentDictionary<string, int> uses, int threshold, Action saveUses, CancellationToken ct)
+     {
+         var meter = options?.CollectTimings == true ? new Meter() : null;
+         var (src, dest, o) = Prepare(root, destination, options, ct);
+         ValidateNonOverlapping(src, dest);
+-        if (o.Links != null || o.Tracker != null) throw new ArgumentException("Materialize uses the manifest's link mapping and does not accept a tracker.", nameof(options));
+-        var entries = tree.SelectEntries(o);
++        if (o.Filtered || o.Links != null || o.Tracker != null) throw new ArgumentException("Materialize requires an unfiltered tree and its original link mapping.", nameof(options));
+         uint cluster = Cluster(src, dest, o.Mode);
+         var totals = new Totals();
+         long dirs = 1, rotations = 0, rotationBytes = 0;
+@@ -280,64 +172,24 @@ public static partial class ReFS
+         try
+         {
+             // Manifest validation guarantees that every parent is an actual directory. Publish links last.
+-            foreach (var entry in entries)
++            foreach (var entry in tree.Entries)
+             {
+                 ct.ThrowIfCancellationRequested();
+                 if (entry.Kind != EntryKind.Directory) continue;
+                 using (meter?.Time(Phase.Creation)) Native.NewDirectory(Path.Combine(dest, entry.RelativePath));
+                 dirs++;
+             }
+-            var groups = entries.Where(x => x.Kind == EntryKind.File).GroupBy(x => x.Sha256!).ToArray();
+-            foreach (var shard in groups.Select(g => g.Key).DistinctBy(hash => hash[..2]))
+-                NoLinks(Path.GetDirectoryName(blobPath(shard))!);
++            var groups = tree.Entries.Where(x => x.Kind == EntryKind.File).GroupBy(x => x.Sha256!);
+             var parallel = new ParallelOptions { MaxDegreeOfParallelism = o.MaxParallelism, CancellationToken = ct };
+-            // A popular blob can dominate the tree. Reserve each replica's remaining budget in one batch,
+-            // then join every reader before rotating. Avoid nested parallelism and keep MaxParallelism global.
+-            int popular = Math.Max(64, entries.Count / Math.Max(1, o.MaxParallelism));
+-            foreach (var group in groups.Where(g => g.Count() >= popular))
+-            {
+-                string hash = group.Key, blob = blobPath(hash);
+-                var info = CheckBlob(blob, hash, group.First().Length);
+-                bool share = cluster > 0 && info.Length >= Math.Max((long)cluster, o.SmallFileBytes);
+-                int count = uses.GetValueOrDefault(hash);
+-                var items = group.ToArray();
+-                for (int start = 0; start < items.Length; )
+-                {
+-                    ct.ThrowIfCancellationRequested();
+-                    int take = items.Length - start;
+-                    string from = blob;
+-                    if (share)
+-                    {
+-                        var selected = RotatingCloneSource.Select(blob, blob + ".replica", count, threshold, ct);
+-                        from = selected.Path;
+-                        count = selected.NextUses - 1;
+-                        take = Math.Min(take, threshold - count);
+-                        if (selected.Rotated) { rotations++; rotationBytes += selected.Bytes; }
+-                        if (from != blob) CheckBlob(from, hash, info.Length);
+-                    }
+-                    int exhausted = 0;
+-                    bool sparse = info.Attributes.HasFlag(FileAttributes.SparseFile);
+-                    Parallel.For(start, start + take, parallel, () => (Stats: NewTotals(), Buffer: (byte[]?)null),
+-                        (i, _, state) =>
+-                        {
+-                            RestoreFile(items[i], from, sparse, state.Stats, ref state.Buffer);
+-                            return state;
+-                        }, state =>
+-                        {
+-                            if (state.Buffer != null) ArrayPool<byte>.Shared.Return(state.Buffer);
+-                            if (state.Stats.Limit != 0) Interlocked.Exchange(ref exhausted, 1);
+-                            Merge(state.Stats);
+-                        });
+-                    if (share) count = exhausted != 0 ? threshold : count + take;
+-                    start += take;
+-                }
+-                if (share) { uses[hash] = count; updated = 1; }
+-            }
+-            Parallel.ForEach(groups.Where(g => g.Count() < popular), parallel, NewTotals,
++            // Serialize repeated references to one blob while unrelated blobs can be restored in parallel.
++            Parallel.ForEach(groups, parallel, () => new Totals { Clock = meter == null ? null : new Meter() },
+                 (group, _, local) =>
+                 {
+                     string hash = group.Key, blob = blobPath(hash);
+-                    var info = CheckBlob(blob, hash, group.First().Length);
++                    NoLinks(blob);
++                    var info = new FileInfo(blob);
++                    if (info.Length != group.First().Length || o.VerifyContents && HashFile(blob, ct) != hash)
++                        throw new InvalidDataException("Invalid blob: " + hash);
+                     bool canShare = cluster > 0 && info.Length >= Math.Max((long)cluster, o.SmallFileBytes);
+                     bool sparse = info.Attributes.HasFlag(FileAttributes.SparseFile);
+                     int count = uses.GetValueOrDefault(hash);
+@@ -366,9 +218,15 @@ public static partial class ReFS
+                                     verified = from;
+                                 }
+                             }
++                            string to = Path.Combine(dest, item.RelativePath);
++                            var stamp = new DateTime(item.LastWriteUtcTicks, DateTimeKind.Utc);
++                            bool win = OperatingSystem.IsWindows();
++                            var meta = new FileMeta(win ? Native.LongPath(from) : from, win ? Native.LongPath(to) : to,
++                                item.Length, win ? stamp.ToFileTimeUtc() : 0, stamp, sparse);
+                             long previous = local.Limit;
+-                            RestoreFile(item, from, sparse, local, ref buffer);
++                            CopyEntry(meta, cluster, o, ref buffer, local, ct);
+                             if (local.Limit != previous) count = threshold;
++                            if (!OperatingSystem.IsWindows() && item.Mode is { } mode) File.SetUnixFileMode(to, mode);
+                         }
+                     }
+                     finally { if (buffer != null) ArrayPool<byte>.Shared.Return(buffer); }
+@@ -378,35 +236,15 @@ public static partial class ReFS
+                         Interlocked.Exchange(ref updated, 1);
+                     }
+                     return local;
+-                }, Merge);
+-
+-            FileInfo CheckBlob(string path, string hash, long length)
+-            {
+-                var info = new FileInfo(path);
+-                if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.Length != length || o.VerifyContents && HashFile(path, ct) != hash)
+-                    throw new InvalidDataException("Invalid blob: " + hash);
+-                return info;
+-            }
+-            Totals NewTotals() => new() { Clock = meter == null ? null : new Meter() };
+-            void Merge(Totals local)
+-            {
+-                lock (totals)
++                }, local =>
+                 {
+-                    totals.Add(local.Report(0));
+-                    meter?.Add(local.Clock!);
+-                }
+-            }
+-            void RestoreFile(TreeEntry item, string from, bool sparse, Totals local, ref byte[]? buffer)
+-            {
+-                string to = Path.Combine(dest, item.RelativePath);
+-                var stamp = new DateTime(item.LastWriteUtcTicks, DateTimeKind.Utc);
+-                bool win = OperatingSystem.IsWindows();
+-                var meta = new FileMeta(win ? Native.LongPath(from) : from, win ? Native.LongPath(to) : to,
+-                    item.Length, win ? stamp.ToFileTimeUtc() : 0, stamp, sparse);
+-                CopyEntry(meta, cluster, o, ref buffer, local, ct);
+-                if (!OperatingSystem.IsWindows() && item.Mode is { } mode) File.SetUnixFileMode(to, mode);
+-            }
+-            foreach (var entry in entries)
++                    lock (totals)
++                    {
++                        totals.Add(local.Report(0));
++                        meter?.Add(local.Clock!);
++                    }
++                });
++            foreach (var entry in tree.Entries)
+             {
+                 if (entry.Kind is EntryKind.File or EntryKind.Directory) continue;
+                 ct.ThrowIfCancellationRequested();
+diff --git optimized/DirectoryIdentities.cs optimized/DirectoryIdentities.cs
+deleted file mode 100644
+index f1569e6..0000000
+--- optimized/DirectoryIdentities.cs
++++ /dev/null
+@@ -1,76 +0,0 @@
+-using System.Buffers;
+-using System.ComponentModel;
+-using System.Runtime.InteropServices;
+-using Microsoft.Win32.SafeHandles;
+-
+-namespace FuFuReFS;
+-
+-// FILE_ID_EXTD_DIR_INFO carries the same 128-bit file identity as USN_RECORD_V3.
+-// Read it with the directory metadata, avoiding a second open/query/close for every entry.
+-internal static class DirectoryIdentities
+-{
+-    internal readonly record struct Entry(string Name, FileAttributes Attributes, Guid? Id, long Length, long UtcTicks)
+-    {
+-        internal bool Directory => (Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory;
+-        internal bool Link => (Attributes & FileAttributes.ReparsePoint) != 0;
+-    }
+-
+-    internal static void Visit(string path, Action<Entry> visit, CancellationToken ct)
+-    {
+-        ct.ThrowIfCancellationRequested();
+-        if (OperatingSystem.IsWindows() && VisitWindows(path, visit, ct)) return;
+-        foreach (var item in new DirectoryInfo(path).EnumerateFileSystemInfos("*", ReFS.AllEntries))
+-        {
+-            ct.ThrowIfCancellationRequested();
+-            Guid? id = OperatingSystem.IsWindows() ? Native.FileIdentity(item.FullName) : null;
+-            visit(new(item.Name, item.Attributes, id,
+-                item is FileInfo f && !item.Attributes.HasFlag(FileAttributes.ReparsePoint) ? f.Length : 0,
+-                item.LastWriteTimeUtc.Ticks));
+-        }
+-    }
+-
+-    private static bool VisitWindows(string path, Action<Entry> visit, CancellationToken ct)
+-    {
+-        const int fileIdExtdDirectoryInfo = 19, header = 88, capacity = 64 * 1024;
+-        using var handle = Native.OpenDirectoryList(path);
+-        var buffer = ArrayPool<byte>.Shared.Rent(capacity);
+-        try
+-        {
+-            bool first = true;
+-            while (true)
+-            {
+-                if (!GetFileInformationByHandleEx(handle, fileIdExtdDirectoryInfo, buffer, capacity))
+-                {
+-                    int error = Marshal.GetLastPInvokeError();
+-                    if (error == 18) return true; // ERROR_NO_MORE_FILES
+-                    if (first && error is 1 or 50 or 87 or 124) return false;
+-                    throw new Win32Exception(error);
+-                }
+-                first = false;
+-                for (int offset = 0; ; )
+-                {
+-                    ct.ThrowIfCancellationRequested();
+-                    var span = buffer.AsSpan(offset, capacity - offset);
+-                    int next = BitConverter.ToInt32(span), bytes = BitConverter.ToInt32(span[60..]);
+-                    if (bytes <= 0 || (bytes & 1) != 0 || bytes > span.Length - header ||
+-                        next != 0 && (next < header + bytes || next > span.Length - header))
+-                        throw new InvalidDataException("Malformed FILE_ID_EXTD_DIR_INFO.");
+-                    var chars = MemoryMarshal.Cast<byte, char>(span.Slice(header, bytes));
+-                    if (!chars.SequenceEqual(".") && !chars.SequenceEqual(".."))
+-                    {
+-                        var id = new Guid(span.Slice(72, 16));
+-                        if (id == Guid.Empty) throw new InvalidDataException("No usable file ID.");
+-                        visit(new(new string(chars), (FileAttributes)BitConverter.ToUInt32(span[56..]), id,
+-                            BitConverter.ToInt64(span[40..]), DateTime.FromFileTimeUtc(BitConverter.ToInt64(span[24..])).Ticks));
+-                    }
+-                    if (next == 0) break;
+-                    offset += next;
+-                }
+-            }
+-        }
+-        finally { ArrayPool<byte>.Shared.Return(buffer); }
+-    }
+-
+-    [DllImport("kernel32", ExactSpelling = true, SetLastError = true)]
+-    private static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int cls, [Out] byte[] info, int size);
+-}
+diff --git optimized/ManifestSink.cs optimized/ManifestSink.cs
+deleted file mode 100644
+index fc8e467..0000000
+--- optimized/ManifestSink.cs
++++ /dev/null
+@@ -1,71 +0,0 @@
+-using System.Collections.Concurrent;
+-
+-namespace FuFuReFS;
+-
+-/// <summary>
+-/// Receives tree entries from <see cref="ReFS.CloneDirectory"/> while it enumerates the source, so a manifest does
+-/// not need a second namespace walk. Clone workers call <see cref="Add"/> concurrently from several threads, in no
+-/// particular order; implementations must be thread-safe. Paths are relative to the clone source root and use
+-/// platform separators. Attach a sink only to a clone that is expected to finish: a failed clone leaves the sink with
+-/// a partial tree that the caller must discard.
+-/// </summary>
+-public interface IManifestSink
+-{
+-    /// <summary>Adds one tracked or snapshot-only entry. Rejected entries never reach the sink.</summary>
+-    void Add(TreeEntry entry);
+-}
+-
+-/// <summary>
+-/// A thread-safe <see cref="IManifestSink"/> that collects the entries of one CloneDirectory call and builds an
+-/// immutable <see cref="TreeManifest"/> from them. Entry marks and shapes match ReFS.CaptureManifest of the same
+-/// source, including file identities and link targets, because the clone uses the identity-aware enumeration when a
+-/// sink is attached.
+-/// </summary>
+-public sealed class ManifestSink : IManifestSink
+-{
+-    private readonly ConcurrentQueue<TreeEntry> entries = new();
+-    private long count, snapshotOnly;
+-
+-    /// <summary>When true, <see cref="Build"/> reads every regular file and fills in its SHA-256.</summary>
+-    public bool HashContents { get; }
+-    public long Count => Interlocked.Read(ref count);
+-    /// <summary>Number of recorded entries whose policy was SnapshotOnly.</summary>
+-    public long SnapshotOnlyCount => Interlocked.Read(ref snapshotOnly);
+-
+-    public ManifestSink(bool hashContents = false) => HashContents = hashContents;
+-
+-    public void Add(TreeEntry entry)
+-    {
+-        ArgumentNullException.ThrowIfNull(entry);
+-        entries.Enqueue(entry);
+-        Interlocked.Increment(ref count);
+-        if (entry.SnapshotOnly) Interlocked.Increment(ref snapshotOnly);
+-    }
+-
+-    /// <summary>
+-    /// Builds the manifest after the clone has completed; adding entries while it runs loses them. The source must
+-    /// stay stable, exactly like ReFS.CaptureManifest(hashContents: true). <paramref name="sourceRoot"/> is the clone
+-    /// source root (or an identical layout) and is required when <see cref="HashContents"/> is true.
+-    /// </summary>
+-    public TreeManifest Build(string? sourceRoot = null, CancellationToken cancellationToken = default)
+-    {
+-        var items = entries.ToArray();
+-        if (HashContents)
+-        {
+-            ArgumentException.ThrowIfNullOrWhiteSpace(sourceRoot);
+-            string root = Path.GetFullPath(sourceRoot);
+-            var parallel = new ParallelOptions
+-            {
+-                CancellationToken = cancellationToken,
+-                MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8)
+-            };
+-            Parallel.For(0, items.Length, parallel, i =>
+-            {
+-                var item = items[i];
+-                if (item.Kind == EntryKind.File && item.Sha256 is null)
+-                    items[i] = item with { Sha256 = ReFS.HashFile(Path.Combine(root, item.RelativePath), cancellationToken) };
+-            });
+-        }
+-        return new TreeManifest(items, HashContents);
+-    }
+-}
+diff --git optimized/Materialization.cs original/Materialization.cs
+index d752ba5..bd8cf73 100644
+--- optimized/Materialization.cs
++++ original/Materialization.cs
+@@ -42,23 +42,14 @@ public static partial class ReFS
+         }
+     }
+
+-    private static readonly System.Buffers.SearchValues<char> InvalidNameChars =
+-        System.Buffers.SearchValues.Create(Path.GetInvalidFileNameChars());
+-
+     internal static string CheckedRelative(string path)
+     {
+         ArgumentException.ThrowIfNullOrWhiteSpace(path);
+         string relative = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+-        ReadOnlySpan<char> rest = relative;
+-        while (true)
+-        {
+-            int end = rest.IndexOf(Path.DirectorySeparatorChar);
+-            var part = end < 0 ? rest : rest[..end];
+-            if (part.IsEmpty || part.SequenceEqual(".") || part.SequenceEqual("..") || part.ContainsAny(InvalidNameChars) ||
+-                OperatingSystem.IsWindows() && part[^1] is '.' or ' ')
+-                throw new ArgumentException("Expected a normalized path relative to the tree root.", nameof(path));
+-            if (end < 0) return relative;
+-            rest = rest[(end + 1)..];
+-        }
++        if (Path.IsPathRooted(relative) || relative.Split(Path.DirectorySeparatorChar).Any(part =>
++                part is "" or "." or ".." || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
++                OperatingSystem.IsWindows() && (part.EndsWith('.') || part.EndsWith(' '))))
++            throw new ArgumentException("Expected a normalized path relative to the tree root.", nameof(path));
++        return relative;
+     }
+ }
+diff --git optimized/Native.cs original/Native.cs
+index 96700b5..9bedb96 100644
+--- optimized/Native.cs
++++ original/Native.cs
+@@ -284,8 +284,6 @@ internal static unsafe class Native
+         catch { Directory.Delete(path); throw; }
+     }
+
+-    internal static SafeFileHandle OpenDirectoryList(string path) => OpenLink(path, FileReadData | FileReadAttributes);
+-
+     internal static Guid FileIdentity(string path)
+     {
+         using var h = OpenLink(path, FileReadAttributes);
+diff --git optimized/OperationTimings.cs original/OperationTimings.cs
+index 534451a..72edfbd 100644
+--- optimized/OperationTimings.cs
++++ original/OperationTimings.cs
+@@ -29,9 +29,7 @@ public static partial class ReFS
+         internal Scope Time(Phase phase) => new(this, phase);
+         internal IEnumerable<T> Enumerate<T>(IEnumerable<T> items)
+         {
+-            IEnumerator<T> iterator;
+-            using (Time(Phase.Enumeration)) iterator = items.GetEnumerator();
+-            using var lifetime = iterator;
++            using var iterator = items.GetEnumerator();
+             while (true)
+             {
+                 using (Time(Phase.Enumeration))
+@@ -60,9 +58,8 @@ public static partial class ReFS
+     private static bool SameContents(string a, string b, long size, Meter? meter, CancellationToken ct)
+     {
+         using var time = meter?.Time(Phase.Verification);
+-        // All reads go into our paired pooled buffer. Avoid two private 4 KiB buffers per file.
+-        using var left = new FileStream(a, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+-        using var right = new FileStream(b, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
++        using var left = File.OpenRead(a);
++        using var right = File.OpenRead(b);
+         if (left.Length != size || right.Length != size) return false;
+         if (size == 0) return true;
+         int block = (int)Math.Min(size, 65536);
+diff --git optimized/ReFS.cs original/ReFS.cs
+index d1f3761..082478f 100644
+--- optimized/ReFS.cs
++++ original/ReFS.cs
+@@ -14,12 +14,7 @@ public static partial class ReFS
+
+     private readonly record struct FileMeta(string SourcePath, string DestPath, long Length, long FileTimeUtc, DateTime LastWriteUtc, bool IsSparse);
+     private readonly record struct LinkMeta(string SourcePath, string DestPath, bool IsDirectory);
+-    private readonly record struct DirWork(string SourceDir, string DestDir, string? LongSourceDir, string? LongDestDir, bool SnapshotOnly = false);
+-    // Normalized source entry: IsDirectory is the raw attribute so links still know whether they name a directory.
+-    private readonly record struct SourceItem(bool IsDirectory, bool IsLink, bool IsSparse, string Name, long Length,
+-        long FileTimeUtc, DateTime LastWriteUtc, Guid? FileId);
+-    // Known/enumerated destination metadata for SyncCompareMode.FileId. FileId is null when unavailable.
+-    private readonly record struct DestMeta(bool IsDir, bool IsLink, long Length, long FileTimeUtc, DateTime LastWriteUtc, Guid? FileId);
++    private readonly record struct DirWork(string SourceDir, string DestDir, string? LongSourceDir, string? LongDestDir);
+
+     public static VolumeCapabilities Probe(string path) => Native.Probe(Full(path));
+
+@@ -28,8 +23,6 @@ public static partial class ReFS
+         var meter = options?.CollectTimings == true ? new Meter() : null;
+         var (src, dest, o) = Prepare(source, destination, options, cancellationToken);
+         if (o.Links is not null || o.Filtered) throw new ArgumentException("Link mappings and filters apply to directory clones only.", nameof(options));
+-        if (o.Policy is not null || o.ManifestSink is not null)
+-            throw new ArgumentException("Entry policies and manifest sinks apply to directory clones only.", nameof(options));
+         var attrs = File.GetAttributes(src);
+         if (attrs.HasFlag(FileAttributes.Directory)) throw new IOException("Expected a source file: " + src);
+         uint cluster = Cluster(src, dest, o.Mode);
+@@ -78,8 +71,6 @@ public static partial class ReFS
+     /// Incrementally mirrors <paramref name="source"/> into <paramref name="destination"/>.
+     /// Unchanged regular files (matching size and last-write timestamp) and unchanged links are skipped;
+     /// changed or new files are block-cloned on ReFS (or physically copied), and stale entries are removed.
+-    /// <see cref="CloneOptions.SyncCompare"/> can require a byte comparison, or an identity check against
+-    /// <see cref="CloneOptions.KnownDestination"/> so a destination is never skipped on metadata alone.
+     /// </summary>
+     public static SyncReport SyncDirectory(string source, string destination, CloneOptions? options = null, CancellationToken cancellationToken = default)
+     {
+@@ -90,16 +81,7 @@ public static partial class ReFS
+         var map = ResolveLinkMapping(src, dest, o);
+
+         if (o.Filtered) throw new ArgumentException("SyncDirectory mirrors the entire tree. Filters apply only to directory clones.", nameof(options));
+-        if (o.Policy is not null || o.ManifestSink is not null)
+-            throw new ArgumentException("Entry policies and manifest sinks apply only to directory clones.", nameof(options));
+-        if (o.SyncCompare == SyncCompareMode.FileId && o.KnownDestination is null)
+-            throw new ArgumentException("SyncCompareMode.FileId requires a KnownDestination manifest.", nameof(options));
+-        if (o.Tracker != null)
+-        {
+-            if (o.KnownDestination is not null || o.SyncCompare == SyncCompareMode.FileId)
+-                throw new ArgumentException("KnownDestination and FileId comparison cannot be combined with a SyncTracker.", nameof(options));
+-            return SyncTracked(src, dest, map, o, meter, cancellationToken);
+-        }
++        if (o.Tracker != null) return SyncTracked(src, dest, map, o, meter, cancellationToken);
+         if (!Directory.Exists(dest))
+         {
+             if (File.Exists(dest)) throw new IOException("Destination exists as a file: " + dest);
+@@ -168,108 +150,61 @@ public static partial class ReFS
+
+         void ProcessDirectory(DirWork dir, Totals local, ref byte[]? buffer)
+         {
+-            string fromRoot = selection == null && o.Policy == null && o.ManifestSink == null ? "" : Path.GetRelativePath(src, dir.SourceDir);
+-            string relative = fromRoot == "." ? "" : fromRoot;
+-            var policy = o.Policy;
+-            var sink = o.ManifestSink;
+             FileMeta[]? batch = null;
+             int buffered = 0;
+             List<LinkMeta>? links = null;
+
+-            if (sink is null)
+-            {
+-                var entries = new FileSystemEnumerable<SourceItem>(
+-                    dir.SourceDir,
+-                    static (ref FileSystemEntry e) =>
+-                    {
+-                        var attrs = e.Attributes;
+-                        bool isDir = e.IsDirectory, isLink = attrs.HasFlag(FileAttributes.ReparsePoint);
+-                        var lw = e.LastWriteTimeUtc;
+-                        return new(isDir, isLink, attrs.HasFlag(FileAttributes.SparseFile), e.FileName.ToString(),
+-                            isDir || isLink ? 0L : e.Length, isDir || isLink ? 0L : lw.ToFileTime(), lw.UtcDateTime, null);
+-                    },
+-                    AllEntries);
+-                foreach (var entry in local.Clock?.Enumerate(entries) ?? entries) Handle(entry, ref buffer);
+-            }
+-            else
+-            {
+-                // The identity-aware pass returns file IDs with the directory metadata, as CaptureManifest records them.
+-                var visited = new List<DirectoryIdentities.Entry>(FlatDirectoryChunkSize);
+-                using (local.Clock?.Time(Phase.Enumeration)) DirectoryIdentities.Visit(dir.SourceDir, visited.Add, cts.Token);
+-                foreach (var item in local.Clock?.Enumerate(visited) ?? visited)
+-                {
+-                    var attrs = item.Attributes;
+-                    Handle(new(attrs.HasFlag(FileAttributes.Directory), item.Link, attrs.HasFlag(FileAttributes.SparseFile), item.Name,
+-                        item.Length, UtcToFileTime(item.UtcTicks), new DateTime(item.UtcTicks, DateTimeKind.Utc), item.Id), ref buffer);
+-                }
+-            }
+-
+-            for (int i = 0; i < buffered; i++) CopyEntry(batch![i], cluster, o, ref buffer, local, cts.Token);
+-
+-            if (links is not null)
+-            {
+-                foreach (var link in links)
++            var entries = new FileSystemEnumerable<(bool IsDir, bool IsLink, bool IsSparse, string Name, long Length, long FileTimeUtc, DateTime LastWriteUtc)>(
++                dir.SourceDir,
++                static (ref FileSystemEntry e) =>
+                 {
+-                    cts.Token.ThrowIfCancellationRequested();
+-                    using var rewrite = local.Clock?.Time(Phase.Links);
+-                    CopyLink(link.SourcePath, link.IsDirectory, link.DestPath, map);
+-                    local.Links++;
+-                }
+-            }
++                    var attrs = e.Attributes;
++                    bool isDir = e.IsDirectory;
++                    bool isLink = attrs.HasFlag(FileAttributes.ReparsePoint);
++                    var lw = e.LastWriteTimeUtc;
++                    return (isDir, isLink, attrs.HasFlag(FileAttributes.SparseFile), e.FileName.ToString(),
++                        isDir || isLink ? 0L : e.Length,
++                        isDir || isLink ? 0L : lw.ToFileTime(),
++                        lw.UtcDateTime);
++                },
++                AllEntries);
+
+-            void Handle(in SourceItem e, ref byte[]? localBuffer)
++            foreach (var e in local.Clock?.Enumerate(entries) ?? entries)
+             {
+                 cts.Token.ThrowIfCancellationRequested();
+-                string child = relative.Length == 0 ? e.Name : Path.Combine(relative, e.Name);
+-                bool directory = e.IsDirectory && !e.IsLink;
+-                if (selection != null && !selection.Allows(child, directory)) return;
+-                var decision = PolicyFor(child);
+-                if (decision == EntryPolicy.Exclude) return;
+-                // SnapshotOnly is materialized exactly like Track; only the manifest mark and the ordinary diff change.
+-                bool snapshotOnly = dir.SnapshotOnly || decision == EntryPolicy.SnapshotOnly;
+-                if (snapshotOnly) local.SnapshotOnly++;
+-
+-                if (sink is not null)
+-                {
+-                    if (e.IsLink) sink.Add(CaptureLink(src, child, e.IsDirectory, e.FileId) with { SnapshotOnly = snapshotOnly });
+-                    else if (directory) sink.Add(new TreeEntry(child, EntryKind.Directory, FileId: e.FileId) { SnapshotOnly = snapshotOnly });
+-                    else sink.Add(new TreeEntry(child, EntryKind.File, e.Length, e.LastWriteUtc.Ticks, e.FileId,
+-                        Mode: OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(Path.Combine(src, child))) { SnapshotOnly = snapshotOnly });
+-                }
+-
++                if (selection != null && !selection.Allows(Path.GetRelativePath(src, Path.Combine(dir.SourceDir, e.Name)), e.IsDir && !e.IsLink)) continue;
++                bool longFile = win && !e.IsDir && !e.IsLink;
++                string sp = longFile ? dir.LongSourceDir + "\\" + e.Name : Path.Combine(dir.SourceDir, e.Name);
++                string dp = longFile ? dir.LongDestDir + "\\" + e.Name : Path.Combine(dir.DestDir, e.Name);
+                 if (e.IsLink)
+                 {
+                     links ??= [];
+-                    links.Add(new(Path.Combine(dir.SourceDir, e.Name), Path.Combine(dir.DestDir, e.Name), e.IsDirectory));
+-                    return;
++                    links.Add(new(sp, dp, e.IsDir));
++                    continue;
+                 }
+-                if (directory)
++                if (e.IsDir)
+                 {
+-                    string source = Path.Combine(dir.SourceDir, e.Name), target = Path.Combine(dir.DestDir, e.Name);
+-                    string? longSource = win ? dir.LongSourceDir + "\\" + e.Name : null;
+-                    string? longTarget = win ? dir.LongDestDir + "\\" + e.Name : null;
++                    string? ldp = win ? dir.LongDestDir + "\\" + e.Name : null;
+                     using var create = local.Clock?.Time(Phase.Creation);
+-                    if (win) Native.NewDirectoryLong(longTarget!);
+-                    else Native.NewDirectory(target);
++                    if (win) Native.NewDirectoryLong(ldp!);
++                    else Native.NewDirectory(dp);
+                     Interlocked.Increment(ref totalDirectories);
+                     Interlocked.Increment(ref pending);
+-                    dirQueue.Enqueue(new(source, target, longSource, longTarget, snapshotOnly));
++                    dirQueue.Enqueue(new(sp, dp, win ? dir.LongSourceDir + "\\" + e.Name : null, ldp));
+                     ready.Release();
+-                    return;
++                    continue;
+                 }
+
+-                var meta = new FileMeta(win ? dir.LongSourceDir + "\\" + e.Name : Path.Combine(dir.SourceDir, e.Name),
+-                    win ? dir.LongDestDir + "\\" + e.Name : Path.Combine(dir.DestDir, e.Name),
+-                    e.Length, e.FileTimeUtc, e.LastWriteUtc, e.IsSparse);
++                var meta = new FileMeta(sp, dp, e.Length, e.FileTimeUtc, e.LastWriteUtc, e.IsSparse);
+                 // Publish small batches during enumeration. Keep copying locally once enough work is queued.
+                 if (workers == 1 || batch == null && (!dirQueue.IsEmpty || Volatile.Read(ref pending) >= workers * 2))
+                 {
+-                    CopyEntry(meta, cluster, o, ref localBuffer, local, cts.Token);
+-                    return;
++                    CopyEntry(meta, cluster, o, ref buffer, local, cts.Token);
++                    continue;
+                 }
+                 batch ??= new FileMeta[FlatDirectoryChunkSize];
+                 batch[buffered++] = meta;
+-                if (buffered != batch.Length) return;
++                if (buffered != batch.Length) continue;
+                 Interlocked.Increment(ref pending);
+                 chunkQueue.Enqueue(batch);
+                 ready.Release();
+@@ -277,18 +212,21 @@ public static partial class ReFS
+                 buffered = 0;
+             }
+
+-            EntryPolicy PolicyFor(string path)
++            for (int i = 0; i < buffered; i++) CopyEntry(batch![i], cluster, o, ref buffer, local, cts.Token);
++
++            if (links is not null)
+             {
+-                if (policy is null) return EntryPolicy.Track;
+-                var decision = policy(path);
+-                if (!Enum.IsDefined(decision)) throw new ArgumentException("CloneOptions.Policy returned an undefined EntryPolicy value.", nameof(o));
+-                return decision;
++                foreach (var link in links)
++                {
++                    cts.Token.ThrowIfCancellationRequested();
++                    using var rewrite = local.Clock?.Time(Phase.Links);
++                    CopyLink(link.SourcePath, link.IsDirectory, link.DestPath, map);
++                    local.Links++;
++                }
+             }
+         }
+     }
+
+-    private static long UtcToFileTime(long ticks) => new DateTime(ticks, DateTimeKind.Utc).ToFileTimeUtc();
+-
+     private static void RunWorkers(int count, Action worker)
+     {
+         if (count == 1) { worker(); return; }
+@@ -299,23 +237,15 @@ public static partial class ReFS
+     }
+
+     private static SyncReport SyncDirectoryCore(string src, string dest, LinkMapping map, uint cluster, CloneOptions o, Meter? meter,
+-        CancellationToken ct, SyncTracker.Changes? dirty = null)
++        CancellationToken ct, IReadOnlyCollection<string>? dirty = null)
+     {
+         bool win = OperatingSystem.IsWindows();
+         var comparer = PathComparer;
+-        bool fileIdMode = o.CompareFileId;
+-        var knownDestination = o.KnownDestination;
+-        var dirQueue = new ConcurrentQueue<(DirWork Dir, HashSet<string>? Names, string[]? Batch, bool Enumerate)>();
+-        if (dirty == null) dirQueue.Enqueue((new(src, dest, win ? Native.LongPath(src) : null, win ? Native.LongPath(dest) : null), null, null, true));
+-        else foreach (var (relative, names) in dirty)
++        var dirQueue = new ConcurrentQueue<DirWork>();
++        foreach (string relative in dirty ?? [""])
+         {
+             string from = Path.Combine(src, relative), to = Path.Combine(dest, relative);
+-            var work = new DirWork(from, to, Native.LongPath(from), Native.LongPath(to));
+-            // A wide folder can contain the entire change set. Divide only known, disjoint file names.
+-            bool enumerate = dirty.NamespaceParents.Contains(relative);
+-            if (!enumerate && dirty.Count < o.MaxParallelism && names is { Count: >= 16 })
+-                foreach (var batch in names.Chunk(FlatDirectoryChunkSize)) dirQueue.Enqueue((work, null, batch, false));
+-            else dirQueue.Enqueue((work, names, null, enumerate));
++            dirQueue.Enqueue(new(from, to, win ? Native.LongPath(from) : null, win ? Native.LongPath(to) : null));
+         }
+         int pending = dirQueue.Count;
+         long totalDirectories = dirty == null ? 1 : 0, scanned = 0;
+@@ -332,7 +262,7 @@ public static partial class ReFS
+         var rep = totals.Report(Interlocked.Read(ref totalDirectories));
+         return new(rep.Files, rep.Directories, rep.Links, rep.ClonedBytes, rep.CopiedBytes, rep.ReferenceLimitFallbacks,
+             Interlocked.Read(ref unchangedFiles), Interlocked.Read(ref unchangedLinks),
+-            Interlocked.Read(ref deletedFiles), Interlocked.Read(ref deletedDirs)) { DirectoriesScanned = dirty?.Count ?? scanned };
++            Interlocked.Read(ref deletedFiles), Interlocked.Read(ref deletedDirs)) { DirectoriesScanned = scanned };
+
+         void RunWorker()
+         {
+@@ -343,11 +273,9 @@ public static partial class ReFS
+                 while (true)
+                 {
+                     ready.Wait(cts.Token);
+-                    if (!dirQueue.TryDequeue(out var work)) break;
++                    if (!dirQueue.TryDequeue(out var dir)) break;
+                     Interlocked.Increment(ref scanned);
+-                    if (work.Batch != null) ProcessKnownFiles(work.Dir, work.Batch, local, ref buffer);
+-                    else if (!work.Enumerate && work.Names is { Count: <= 8 } names) ProcessKnownFiles(work.Dir, names, local, ref buffer);
+-                    else ProcessSyncDir(work.Dir, work.Names, local, ref buffer);
++                    ProcessSyncDir(dir, local, ref buffer);
+                     if (Interlocked.Decrement(ref pending) == 0) ready.Release(workers);
+                 }
+             }
+@@ -359,79 +287,29 @@ public static partial class ReFS
+                 lock (totals)
+                 {
+                     totals.Add(local.Report(0));
+-                    unchangedFiles += local.Unchanged;
+                     meter?.Add(local.Clock!);
+                 }
+             }
+         }
+
+-        void ProcessKnownFiles(DirWork dir, IEnumerable<string> names, Totals local, ref byte[]? buffer)
+-        {
+-            // A previously verified pair, with no namespace changes. Avoid walking a wide parent for one write.
+-            foreach (var name in names)
+-            {
+-                cts.Token.ThrowIfCancellationRequested();
+-                var a = new FileInfo(Path.Combine(dir.SourceDir, name));
+-                var b = new FileInfo(Path.Combine(dir.DestDir, name));
+-                if (!a.Exists || !b.Exists || ((a.Attributes | b.Attributes) & FileAttributes.ReparsePoint) != 0)
+-                    throw new IOException("Tracked file changed type during sync: " + name);
+-                if (a.Length == b.Length && (!o.PreserveTimestamps || a.LastWriteTimeUtc == b.LastWriteTimeUtc) &&
+-                    SameContents(a.FullName, b.FullName, a.Length, local.Clock, cts.Token))
+-                {
+-                    local.Unchanged++;
+-                    continue;
+-                }
+-                RemoveExisting(local.Clock, b.FullName, false, false, false);
+-                var meta = new FileMeta(Native.LongPath(a.FullName), Native.LongPath(b.FullName), a.Length,
+-                    a.LastWriteTimeUtc.ToFileTimeUtc(), a.LastWriteTimeUtc, a.Attributes.HasFlag(FileAttributes.SparseFile));
+-                CopyEntry(meta, cluster, o, ref buffer, local, cts.Token);
+-            }
+-        }
+-
+-        void ProcessSyncDir(DirWork dir, HashSet<string>? names, Totals local, ref byte[]? buffer)
++        void ProcessSyncDir(DirWork dir, Totals local, ref byte[]? buffer)
+         {
+-            var destEntries = new Dictionary<string, DestMeta>(comparer);
+-            if (fileIdMode && win)
+-            {
+-                // One metadata pass yields the live identities that SyncCompareMode.FileId checks against the manifest.
+-                var visited = new List<DirectoryIdentities.Entry>(FlatDirectoryChunkSize);
+-                using (local.Clock?.Time(Phase.Enumeration)) DirectoryIdentities.Visit(dir.DestDir, visited.Add, cts.Token);
+-                foreach (var d in local.Clock?.Enumerate(visited) ?? visited)
+-                {
+-                    cts.Token.ThrowIfCancellationRequested();
+-                    if (names != null && !names.Contains(d.Name)) continue;
+-                    var stamp = new DateTime(d.UtcTicks, DateTimeKind.Utc);
+-                    destEntries[d.Name] = new(d.Attributes.HasFlag(FileAttributes.Directory), d.Link, d.Length, stamp.ToFileTimeUtc(), stamp, d.Id);
+-                }
+-            }
+-            else
+-            {
+-                var existing = new FileSystemEnumerable<(string Name, DestMeta Meta)>(
+-                    dir.DestDir,
+-                    static (ref FileSystemEntry e) =>
+-                    {
+-                        bool isDir = e.IsDirectory;
+-                        bool isLink = e.Attributes.HasFlag(FileAttributes.ReparsePoint);
+-                        var lw = e.LastWriteTimeUtc;
+-                        return (e.FileName.ToString(), new DestMeta(isDir, isLink, isDir || isLink ? 0L : e.Length,
+-                            isDir || isLink ? 0L : lw.ToFileTime(), lw.UtcDateTime, null));
+-                    },
+-                    AllEntries);
+-                foreach (var d in local.Clock?.Enumerate(existing) ?? existing)
++            var destEntries = new Dictionary<string, (bool IsDir, bool IsLink, long Length, long FileTimeUtc, DateTime LastWriteUtc)>(comparer);
++            var existing = new FileSystemEnumerable<(string Name, bool IsDir, bool IsLink, long Length, long FileTimeUtc, DateTime LastWriteUtc)>(
++                dir.DestDir,
++                static (ref FileSystemEntry e) =>
+                 {
+-                    cts.Token.ThrowIfCancellationRequested();
+-                    if (names != null && !names.Contains(d.Name)) continue;
+-                    destEntries[d.Name] = d.Meta;
+-                }
+-            }
+-
+-            IReadOnlyDictionary<string, TreeEntry>? known = null;
+-            string relativeDir = "";
+-            if (fileIdMode)
++                    bool isDir = e.IsDirectory;
++                    bool isLink = e.Attributes.HasFlag(FileAttributes.ReparsePoint);
++                    var lw = e.LastWriteTimeUtc;
++                    return (e.FileName.ToString(), isDir, isLink, isDir || isLink ? 0L : e.Length,
++                        isDir || isLink ? 0L : lw.ToFileTime(), lw.UtcDateTime);
++                },
++                AllEntries);
++            foreach (var d in local.Clock?.Enumerate(existing) ?? existing)
+             {
+-                string relative = Path.GetRelativePath(src, dir.SourceDir);
+-                relativeDir = relative == "." ? "" : relative;
+-                known = knownDestination!.ChildrenOf(relativeDir);
++                cts.Token.ThrowIfCancellationRequested();
++                destEntries[d.Name] = (d.IsDir, d.IsLink, d.Length, d.FileTimeUtc, d.LastWriteUtc);
+             }
+
+             var srcEntries = new FileSystemEnumerable<(string Name, bool IsDir, bool IsLink, bool IsSparse, long Length, long FileTimeUtc, DateTime LastWriteUtc)>(
+@@ -450,19 +328,11 @@ public static partial class ReFS
+             foreach (var s in local.Clock?.Enumerate(srcEntries) ?? srcEntries)
+             {
+                 cts.Token.ThrowIfCancellationRequested();
+-                if (names != null && !names.Contains(s.Name)) continue;
+                 bool hadDest = destEntries.Remove(s.Name, out var dst);
+-                bool sameId = !fileIdMode || (dst.FileId != null && known != null &&
+-                    known.TryGetValue(Path.Combine(relativeDir, s.Name), out var recorded) && recorded.Kind == EntryKind.File &&
+-                    recorded.FileId == dst.FileId && recorded.Length == dst.Length && recorded.LastWriteUtcTicks == dst.LastWriteUtc.Ticks);
+-                if (hadDest && !s.IsDir && !s.IsLink && !dst.IsDir && !dst.IsLink && !o.CompareContents && sameId &&
+-                    dst.Length == s.Length && (win ? dst.FileTimeUtc == s.FileTimeUtc : dst.LastWriteUtc == s.LastWriteUtc))
+-                {
+-                    local.Unchanged++;
+-                    continue;
+-                }
+                 string sp = Path.Combine(dir.SourceDir, s.Name);
+                 string dp = Path.Combine(dir.DestDir, s.Name);
++                string? lsp = win ? dir.LongSourceDir + "\\" + s.Name : null;
++                string? ldp = win ? dir.LongDestDir + "\\" + s.Name : null;
+
+                 if (s.IsLink)
+                 {
+@@ -484,9 +354,6 @@ public static partial class ReFS
+
+                 if (s.IsDir)
+                 {
+-                    if (dirty != null && hadDest && dst.IsDir && !dst.IsLink) continue;
+-                    string? lsp = win ? dir.LongSourceDir + "\\" + s.Name : null;
+-                    string? ldp = win ? dir.LongDestDir + "\\" + s.Name : null;
+                     if (hadDest && (!dst.IsDir || dst.IsLink))
+                     {
+                         RemoveExisting(local.Clock, dp, dst.IsDir, dst.IsLink, countDeleted: false);
+@@ -499,22 +366,23 @@ public static partial class ReFS
+                         else Native.NewDirectory(dp);
+                         Interlocked.Increment(ref totalDirectories);
+                     }
++                    if (dirty != null && hadDest) continue;
+                     Interlocked.Increment(ref pending);
+-                    dirQueue.Enqueue((new(sp, dp, lsp, ldp), null, null, true));
++                    dirQueue.Enqueue(new(sp, dp, lsp, ldp));
+                     ready.Release();
+                     continue;
+                 }
+
+                 // Regular file
+-                if (o.CompareContents && sameId && hadDest && !dst.IsDir && !dst.IsLink && dst.Length == s.Length &&
+-                    (!o.PreserveTimestamps || (win ? dst.FileTimeUtc == s.FileTimeUtc : dst.LastWriteUtc == s.LastWriteUtc)) &&
+-                    SameContents(sp, dp, s.Length, local.Clock, cts.Token))
++                if (hadDest && !dst.IsDir && !dst.IsLink && dst.Length == s.Length &&
++                    (!o.PreserveTimestamps && o.VerifyContents || (win ? dst.FileTimeUtc == s.FileTimeUtc : dst.LastWriteUtc == s.LastWriteUtc)) &&
++                    (!o.VerifyContents || SameContents(sp, dp, s.Length, local.Clock, cts.Token)))
+                 {
+-                    local.Unchanged++;
++                    Interlocked.Increment(ref unchangedFiles);
+                     continue;
+                 }
+                 if (hadDest) RemoveExisting(local.Clock, dp, dst.IsDir, dst.IsLink, countDeleted: false);
+-                var meta = new FileMeta(win ? Native.LongPath(sp) : sp, win ? Native.LongPath(dp) : dp, s.Length, s.FileTimeUtc, s.LastWriteUtc, s.IsSparse);
++                var meta = new FileMeta(win ? lsp! : sp, win ? ldp! : dp, s.Length, s.FileTimeUtc, s.LastWriteUtc, s.IsSparse);
+                 CopyEntry(meta, cluster, o, ref buffer, local, cts.Token);
+             }
+
+@@ -792,11 +660,10 @@ public static partial class ReFS
+     private sealed class Totals
+     {
+         private long files, cloned, copied, limit;
+-        internal long Links, Unchanged;
++        internal long Links;
+         internal long Limit => limit;
+         internal Meter? Clock;
+-        internal long SnapshotOnly;
+-        internal void Add(CloneReport r) { SnapshotOnly += r.SnapshotEntries; files += r.Files; Links += r.Links; cloned += r.ClonedBytes; copied += r.CopiedBytes; limit += r.ReferenceLimitFallbacks; }
+-        internal CloneReport Report(long dirs) => new(files, dirs, Links, cloned, copied, limit) { SnapshotEntries = SnapshotOnly };
++        internal void Add(CloneReport r) { files += r.Files; Links += r.Links; cloned += r.ClonedBytes; copied += r.CopiedBytes; limit += r.ReferenceLimitFallbacks; }
++        internal CloneReport Report(long dirs) => new(files, dirs, Links, cloned, copied, limit);
+     }
+ }
+diff --git optimized/StoreAccess.cs optimized/StoreAccess.cs
+deleted file mode 100644
+index 0b88426..0000000
+--- optimized/StoreAccess.cs
++++ /dev/null
+@@ -1,50 +0,0 @@
+-using System.Runtime.CompilerServices;
+-[assembly: InternalsVisibleTo("FuFuReFS.Store")]
+-
+-namespace FuFuReFS;
+-
+-public static partial class ReFS
+-{
+-    internal static TreeEntry CaptureLink(string root, string path, bool directory, Guid? id)
+-    {
+-        string full = Path.Combine(root, path);
+-        var target = ResolveMappedLinkTarget(full, directory, new(root, root));
+-        bool inside = Path.IsPathFullyQualified(target) && Within(target, root);
+-        var kind = IsJunction(full, directory) ? EntryKind.Junction : directory ? EntryKind.DirectoryLink : EntryKind.FileLink;
+-        return new(path, kind, FileId: id, LinkTarget: inside ? Path.GetRelativePath(root, target) : target, InternalAbsolute: inside);
+-    }
+-
+-    // Store has already validated the source file and destination parent for each entry.
+-    // Select the volume pair once per operation and reuse each worker's copy buffer.
+-    internal static uint ClusterForTree(string source, string destination, CloneMode mode) =>
+-        Cluster(source, Path.Combine(destination, "entry"), mode);
+-
+-    internal sealed class ManifestCopyWorker(uint cluster, CloneOptions options) : IDisposable
+-    {
+-        private byte[]? buffer;
+-        internal CloneReport Copy(string source, string destination, TreeEntry entry, FileAttributes attributes, CancellationToken ct)
+-        {
+-            var timestamp = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc);
+-            var report = OperatingSystem.IsWindows()
+-                ? CopyFileWindows(Native.LongPath(source), Native.LongPath(destination), entry.Length, timestamp.ToFileTimeUtc(),
+-                    attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, false, null, ct)
+-                : CopyFilePortable(source, destination, timestamp, options,
+-                    buffer ??= System.Buffers.ArrayPool<byte>.Shared.Rent(InitialWorkerBufferBytes), null, ct);
+-            if (report.CopiedBytes + report.ClonedBytes != entry.Length) throw new IOException("Unexpected snapshot length: " + entry.RelativePath);
+-            return report;
+-        }
+-
+-        public void Dispose()
+-        {
+-            if (buffer != null) System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+-            buffer = null;
+-        }
+-    }
+-
+-    internal static void RestoreLink(string root, TreeEntry entry)
+-    {
+-        var target = entry.LinkTarget ?? throw new InvalidDataException("Missing link target");
+-        if (entry.InternalAbsolute) target = Path.GetFullPath(target, root);
+-        CreateLink(Path.Combine(root, entry.RelativePath), target, entry.Kind != EntryKind.FileLink, entry.Kind == EntryKind.Junction);
+-    }
+-}
+diff --git optimized/SyncTracker.cs original/SyncTracker.cs
+index d190579..588e3ee 100644
+--- optimized/SyncTracker.cs
++++ original/SyncTracker.cs
+@@ -2,206 +2,103 @@ using System.ComponentModel;
+
+ namespace FuFuReFS;
+
+-public sealed record TrackingReport(bool Incremental, int JournalRecords, long DirectoriesRechecked, string? FallbackReason)
+-{
+-    /// <summary>Distinct file names selected by known identities. Excludes whole-parent rescans.</summary>
+-    public long TargetedFiles { get; init; }
+-    public int ParentRescans { get; init; }
+-    public bool UsedNamedJournal { get; init; }
+-}
++public sealed record TrackingReport(bool Incremental, int JournalRecords, long DirectoriesRechecked, string? FallbackReason);
+
+ /// <summary>Reusable in-memory state for one mirror. Keep both roots stable and close writers during each sync.</summary>
+ public sealed class SyncTracker
+ {
+-    /// <summary>Try the read-only volume handle for names on file creates, deletes and renames. Falls back when unavailable.</summary>
+-    public bool UseJournalNames { get; init; }
+     internal readonly object Gate = new();
+     internal Index? Current;
+     public UsnCursor? Cursor { get { lock (Gate) return Current?.Cursor; } }
+     public void Reset() { lock (Gate) Current = null; }
+
+-    // A null set requests the whole immediate directory. A structural event always wins over a data hint.
+-    internal sealed class Changes : Dictionary<string, HashSet<string>?>
+-    {
+-        internal Changes() : base(ReFS.PathComparer) { }
+-        internal readonly HashSet<string> NamespaceParents = new(ReFS.PathComparer);
+-        internal void AddFile(string parent, string name)
+-        {
+-            if (!TryGetValue(parent, out var names)) this[parent] = names = new(ReFS.PathComparer);
+-            names?.Add(name);
+-        }
+-    }
+-
+     internal sealed class Index(string source, string destination, LinkMapping map, bool timestamps)
+     {
+         internal UsnCursor Cursor;
+-        private sealed class Slot(string parent, string name, Guid original, bool link)
+-        {
+-            internal readonly string Parent = parent, Name = name;
+-            internal readonly Guid Original = original;
+-            internal readonly bool Link = link;
+-            internal Guid Mirror;
+-        }
+-        private sealed record DirectoryPair(Guid Original, Guid Mirror, Dictionary<string, Slot> Files);
+         private readonly Dictionary<Guid, string> directories = new();
+-        private readonly Dictionary<string, DirectoryPair> pairs = new(ReFS.PathComparer);
+-        private readonly Dictionary<Guid, Slot> files = new();
+-        private readonly HashSet<Guid> aliases = [];
++        private readonly Dictionary<string, Guid> roots = new(ReFS.PathComparer);
++        private readonly Dictionary<string, HashSet<Guid>> children = new(ReFS.PathComparer);
++        private readonly Dictionary<Guid, HashSet<string>> parents = new();
+
+         internal bool Matches(string src, string dst, LinkMapping links, bool preserve) =>
+             source == src && destination == dst && map == links && timestamps == preserve &&
+-            pairs[""].Original == Native.FileIdentity(src) && pairs[""].Mirror == Native.FileIdentity(dst);
+-
+-        private void Bind(Guid id, Slot slot)
+-        {
+-            // An ambiguous identity (e.g. hard links) must never select just one name.
+-            if (!files.TryAdd(id, slot)) aliases.Add(id);
+-        }
++            roots[source] == Native.FileIdentity(src) && roots[destination] == Native.FileIdentity(dst);
+
+-        internal void Refresh(Changes? changed, CancellationToken ct)
++        internal void Refresh(IReadOnlyCollection<string>? changed, CancellationToken ct)
+         {
+-            var pending = new Stack<string>();
+-            if (changed == null) pending.Push("");
+-            else foreach (var (relative, names) in changed)
+-            {
+-                ct.ThrowIfCancellationRequested();
+-                if (names == null || names.Count > 8 || changed.NamespaceParents.Contains(relative)) { pending.Push(relative); continue; }
+-                // A data-only pass only replaces destination files. Preserve the source identity and all siblings.
+-                var pair = pairs[relative];
+-                foreach (var name in names)
+-                {
+-                    var slot = pair.Files[name];
+-                    var next = Native.FileIdentity(Path.Combine(destination, relative, name));
+-                    if (next == slot.Mirror) continue;
+-                    files.Remove(slot.Mirror);
+-                    slot.Mirror = next;
+-                    Bind(next, slot);
+-                }
+-            }
+-            // A rename can reuse a file ID in a different parent. Detach both old bindings before indexing either side.
+-            if (changed != null) foreach (var parent in pending)
+-            {
+-                var previous = pairs[parent].Files;
+-                foreach (var slot in previous.Values)
+-                {
+-                    files.Remove(slot.Original);
+-                    files.Remove(slot.Mirror);
+-                }
+-                previous.Clear();
+-            }
+-            while (pending.TryPop(out var relative))
++            var pending = new Stack<string>(changed ?? [""]);
++            while (pending.TryPop(out string? relative))
+             {
+                 ct.ThrowIfCancellationRequested();
+-                string from = Path.Combine(source, relative), to = Path.Combine(destination, relative);
+-                if (!pairs.TryGetValue(relative, out var pair))
+-                {
+-                    pair = new(Native.FileIdentity(from), Native.FileIdentity(to), new(ReFS.PathComparer));
+-                    if (!directories.TryAdd(pair.Original, relative) || !directories.TryAdd(pair.Mirror, relative))
+-                        throw new InvalidDataException("Ambiguous directory identity.");
+-                    pairs.Add(relative, pair);
+-                }
+-                DirectoryIdentities.Visit(from, entry =>
+-                {
+-                    if (entry.Directory)
++                if (children.Remove(relative, out var previous))
++                    foreach (var id in previous)
+                     {
+-                        if (changed == null) pending.Push(Path.Combine(relative, entry.Name));
+-                        else if (!pairs.ContainsKey(Path.Combine(relative, entry.Name))) throw new InvalidDataException("New directory during refresh.");
+-                        return;
++                        parents[id].Remove(relative);
++                        if (parents[id].Count == 0) parents.Remove(id);
+                     }
+-                    var slot = new Slot(relative, entry.Name, entry.Id!.Value, entry.Link);
+-                    if (!pair.Files.TryAdd(entry.Name, slot)) throw new InvalidDataException("Ambiguous file name.");
+-                    Bind(slot.Original, slot);
+-                }, ct);
+-                int matched = 0;
+-                DirectoryIdentities.Visit(to, entry =>
++                var ids = children[relative] = [];
++                Scan(source, true);
++                Scan(destination, false);
++
++                void Scan(string root, bool fromSource)
+                 {
+-                    if (entry.Directory) return;
+-                    if (!pair.Files.TryGetValue(entry.Name, out var slot) || slot.Link != entry.Link)
+-                        throw new InvalidDataException("Mirror changed during indexing.");
+-                    slot.Mirror = entry.Id!.Value;
+-                    Bind(slot.Mirror, slot);
+-                    matched++;
+-                }, ct);
+-                if (matched != pair.Files.Count) throw new InvalidDataException("Incomplete mirror index.");
++                    string path = Path.Combine(root, relative);
++                    Guid directoryId = Native.FileIdentity(path);
++                    directories[directoryId] = relative;
++                    if (relative.Length == 0) roots[root] = directoryId;
++                    foreach (var item in new DirectoryInfo(path).EnumerateFileSystemInfos("*", ReFS.AllEntries))
++                    {
++                        ct.ThrowIfCancellationRequested();
++                        if ((item.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory)
++                        {
++                            if (fromSource && changed == null) pending.Push(Path.Combine(relative, item.Name));
++                            continue;
++                        }
++                        Guid id = Native.FileIdentity(item.FullName);
++                        ids.Add(id);
++                        if (!parents.TryGetValue(id, out var set)) parents.Add(id, set = new(ReFS.PathComparer));
++                        set.Add(relative);
++                    }
++                }
+             }
+         }
+
+-        internal Changes ReadDirty(ChangeJournal journal, out int count, CancellationToken ct)
++        internal HashSet<string> ReadDirty(ChangeJournal journal, out int count, CancellationToken ct)
+         {
+-            var dirty = new Changes();
+-            count = journal.Read(Cursor, (change, name) =>
++            var dirty = new HashSet<string>(ReFS.PathComparer);
++            count = journal.Read(Cursor, change =>
+             {
+-                const uint ambiguous = 0x10000 | 0x100000; // hard link, reparse
+-                const uint structural = ChangeJournal.NamespaceChange | ambiguous;
+-                bool topology = (change.Reason & structural) != 0;
+                 bool knownParent = directories.TryGetValue(change.ParentId, out var parent);
+-                if (topology && (directories.ContainsKey(change.FileId) || knownParent && change.Attributes.HasFlag(FileAttributes.Directory)))
++                // A changed directory binding can hide an entire pre-populated subtree. Rebuild the index.
++                const uint structural = 0x100 | 0x200 | 0x1000 | 0x2000 | 0x100000;
++                if ((change.Reason & structural) != 0 && (directories.ContainsKey(change.FileId) ||
++                    knownParent && change.Attributes.HasFlag(FileAttributes.Directory)))
+                     throw new InvalidDataException("Directory topology changed.");
+-                if (aliases.Contains(change.FileId)) throw new InvalidDataException("Changed file has multiple names.");
+-                files.TryGetValue(change.FileId, out var slot);
+-                if (name != null && knownParent && (change.Reason & ambiguous) == 0 &&
+-                    (change.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0 && slot?.Link != true)
+-                {
+-                    // Names only filter a fresh enumeration. No journal-provided path is used to open or delete a file.
+-                    dirty.NamespaceParents.Add(parent!);
+-                    dirty.AddFile(parent!, name);
+-                    if (slot != null)
+-                    {
+-                        dirty.NamespaceParents.Add(slot.Parent);
+-                        dirty.AddFile(slot.Parent, slot.Name);
+-                    }
+-                    return;
+-                }
+-                if (slot != null)
+-                {
+-                    if (topology || slot.Link || parent != slot.Parent || change.Attributes.HasFlag(FileAttributes.ReparsePoint))
+-                        dirty[slot.Parent] = null;
+-                    else
+-                    {
+-                        dirty.AddFile(slot.Parent, slot.Name);
+-                        return;
+-                    }
+-                }
+-                if (knownParent) dirty[parent!] = null;
++                if (knownParent) dirty.Add(parent!);
++                // Also catch writes through another name for the same file, including outside the tracked roots.
++                if (parents.TryGetValue(change.FileId, out var aliases)) dirty.UnionWith(aliases);
+             }, ct);
++            foreach (string relative in dirty)
++            {
++                CheckParent(source, relative);
++                CheckParent(destination, relative);
++            }
+             return dirty;
+         }
+
+-        internal void ValidateParents(Changes changed, int workers, CancellationToken ct)
++        private void CheckParent(string root, string relative)
+         {
+-            if (changed.Count < 8 || workers == 1)
+-            {
+-                foreach (var relative in changed.Keys) Validate(relative);
+-                return;
+-            }
+-            // Only read the index in parallel. Complete all identity checks before the first mirror write.
+-            try
+-            {
+-                Parallel.ForEach(changed.Keys, new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = ct }, Validate);
+-            }
+-            catch (AggregateException ex) when (ex.InnerExceptions.All(ReFS.JournalUnavailable))
+-            {
+-                throw new InvalidDataException("Cannot validate changed directories: " + ex.InnerExceptions[0].Message, ex);
+-            }
+-
+-            void Validate(string relative)
+-            {
+-                ct.ThrowIfCancellationRequested();
+-                if (relative.Length == 0) return; // Checked by Matches.
+-                var pair = pairs[relative];
+-                string from = Path.Combine(source, relative), to = Path.Combine(destination, relative);
+-                ReFS.NoLinks(from);
+-                ReFS.NoLinks(to);
+-                if (Native.FileIdentity(from) != pair.Original || Native.FileIdentity(to) != pair.Mirror)
+-                    throw new InvalidDataException("Parent identity changed.");
+-            }
++            string path = Path.Combine(root, relative);
++            ReFS.NoLinks(path);
++            if (!directories.TryGetValue(Native.FileIdentity(path), out string? known) || known != relative)
++                throw new InvalidDataException("Parent identity changed.");
+         }
+     }
+ }
+
+ public static partial class ReFS
+ {
+-    internal static bool JournalUnavailable(Exception ex) => ex is Win32Exception or NotSupportedException or
++    private static bool JournalUnavailable(Exception ex) => ex is Win32Exception or NotSupportedException or
+         IOException or UnauthorizedAccessException or InvalidDataException;
+
+     private static SyncReport SyncTracked(string src, string dest, LinkMapping map, CloneOptions o, Meter? meter, CancellationToken ct)
+@@ -212,13 +109,11 @@ public static partial class ReFS
+             ct.ThrowIfCancellationRequested();
+             var index = tracker.Current;
+             tracker.Current = null; // Only publish a cursor after both synchronization and indexing succeed.
+-            SyncTracker.Changes? dirty = null;
++            HashSet<string>? dirty = null;
+             string? reason = null;
+             int records = 0;
+-            bool named = false;
+-            var volume = Probe(src);
+-            bool supported = volume is { FileSystem: "ReFS", VolumeId: not null } &&
+-                Probe(Path.GetDirectoryName(dest)!).VolumeId == volume.VolumeId;
++            bool supported = OperatingSystem.IsWindows() && Probe(src) is { FileSystem: "ReFS", VolumeId: { } volume } &&
++                Probe(Path.GetDirectoryName(dest)!).VolumeId == volume;
+             if (!supported) reason = "Tracking requires two roots on one ReFS volume.";
+             else if (index == null || !Directory.Exists(dest)) reason = "Initial scan or missing mirror.";
+             else
+@@ -226,46 +121,24 @@ public static partial class ReFS
+                 NoLinks(dest);
+                 try
+                 {
+-                    using var journal = new ChangeJournal(volume, tracker.UseJournalNames);
+-                    if (index.Matches(src, dest, map, o.PreserveTimestamps))
+-                    {
+-                        var cursor = journal.Cursor;
+-                        SyncTracker.Changes changes;
+-                        try
+-                        {
+-                            changes = index.ReadDirty(journal, out records, ct);
+-                            named = journal.HasNames;
+-                        }
+-                        catch (Win32Exception) when (journal.HasNames)
+-                        {
+-                            using var ordinary = new ChangeJournal(volume);
+-                            changes = index.ReadDirty(ordinary, out records, ct);
+-                            cursor = ordinary.Cursor;
+-                        }
+-                        index.ValidateParents(changes, o.MaxParallelism, ct);
+-                        dirty = changes;
+-                        if (dirty.Count == 0)
+-                        {
+-                            index.Cursor = cursor;
+-                            tracker.Current = index;
+-                            return new SyncReport { Timings = meter?.Finish(), Tracking = new(true, records, 0, null) { UsedNamedJournal = named } };
+-                        }
+-                    }
++                    using var journal = new ChangeJournal(src);
++                    if (index.Matches(src, dest, map, o.PreserveTimestamps)) dirty = index.ReadDirty(journal, out records, ct);
+                     else reason = "Roots or mapping changed.";
+                 }
+                 catch (Exception e) when (JournalUnavailable(e)) { reason = e.Message; }
+             }
+
++            // A tracked mirror always starts with a verified baseline. A dirty parent may contain nameless V3 changes.
+             var verified = o with { Tracker = null, VerifyContents = true };
+             SyncReport result = dirty == null ? SyncDirectory(src, dest, verified, ct) :
+-                SyncDirectoryCore(src, dest, map, Cluster(src, dest, o.Mode), verified, meter, ct, dirty);
++                dirty.Count == 0 ? default : SyncDirectoryCore(src, dest, map, Cluster(src, dest, o.Mode), verified, meter, ct, dirty);
+             if (supported)
+             {
+                 try
+                 {
+-                    // Caller keeps the source stable and owns the destination exclusively throughout this sync.
+-                    using var completed = new ChangeJournal(volume);
+-                    var next = completed.Cursor;
++                    // As for normal sync, the caller owns the destination exclusively and holds the source stable.
++                    // Skip our own mirror writes, then keep any events produced while building the next index.
++                    var next = GetUsnCursor(src);
+                     if (dirty == null) index = new(src, dest, map, o.PreserveTimestamps);
+                     else if (index!.Cursor.JournalId != next.JournalId || index.Cursor.VolumeId != next.VolumeId)
+                         throw new InvalidDataException("Journal changed during sync.");
+@@ -280,11 +153,6 @@ public static partial class ReFS
+             {
+                 Timings = phases == null ? null : phases with { Elapsed = meter!.Elapsed },
+                 Tracking = new(dirty != null, records, result.DirectoriesScanned, reason)
+-                {
+-                    UsedNamedJournal = named,
+-                    TargetedFiles = dirty?.Values.Sum(names => (long)(names?.Count ?? 0)) ?? 0,
+-                    ParentRescans = dirty?.Values.Count(names => names == null) ?? 0
+-                }
+             };
+         }
+     }
+diff --git optimized/TreeManifest.cs original/TreeManifest.cs
+index 9848e38..68504c8 100644
+--- optimized/TreeManifest.cs
++++ original/TreeManifest.cs
+@@ -1,7 +1,6 @@
+ using System.Buffers;
+ using System.Security.Cryptography;
+ using System.Text.Json;
+-using System.Text.Json.Serialization;
+
+ namespace FuFuReFS;
+
+@@ -9,12 +8,7 @@ public enum EntryKind { File, Directory, FileLink, DirectoryLink, Junction }
+
+ /// <summary>FileId identifies a live Windows entry, not its content. Internal absolute links store a root-relative target.</summary>
+ public sealed record TreeEntry(string RelativePath, EntryKind Kind, long Length = 0, long LastWriteUtcTicks = 0,
+-    Guid? FileId = null, string? Sha256 = null, string? LinkTarget = null, bool InternalAbsolute = false, UnixFileMode? Mode = null)
+-{
+-    // Keep the original constructor, deconstructor and canonical JSON when the mark is absent.
+-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+-    public bool SnapshotOnly { get; init; }
+-}
++    Guid? FileId = null, string? Sha256 = null, string? LinkTarget = null, bool InternalAbsolute = false, UnixFileMode? Mode = null);
+
+ /// <summary>A missing Before means added. A missing After means deleted.</summary>
+ public sealed record TreeChange(string RelativePath, TreeEntry? Before, TreeEntry? After);
+@@ -27,41 +21,6 @@ public sealed class TreeManifest
+     private readonly Dictionary<string, byte[]> hashes = new(ReFS.PathComparer);
+     public IReadOnlyList<TreeEntry> Entries { get; }
+     public bool HashContents => document.HashContents;
+-    public long FileCount { get; }
+-    public long DirectoryCount { get; }
+-    public long LinkCount { get; }
+-    public long LogicalBytes { get; }
+-
+-    /// <summary>Looks up a relative path in the immutable namespace without resolving symlinks.</summary>
+-    public TreeEntry? GetEntry(string relativePath)
+-    {
+-        string path = ReFS.CheckedRelative(relativePath);
+-        return children.GetValueOrDefault(Path.GetDirectoryName(path)!)?.GetValueOrDefault(path);
+-    }
+-
+-    /// <summary>Entries directly below one normalized relative directory, keyed by full relative path; null when absent.</summary>
+-    internal IReadOnlyDictionary<string, TreeEntry>? ChildrenOf(string relativeDirectory) =>
+-        relativeDirectory.Length == 0 ? children[""] : children.GetValueOrDefault(relativeDirectory);
+-
+-    internal IReadOnlyList<TreeEntry> SelectEntries(CloneOptions options)
+-    {
+-        if (!options.Filtered) return Entries;
+-        var selection = new PathSelection(options.Include, options.Exclude);
+-        var pending = new Stack<string>();
+-        pending.Push("");
+-        var selected = new List<TreeEntry>();
+-        while (pending.TryPop(out var directory))
+-        {
+-            foreach (var entry in children[directory].Values)
+-            {
+-                bool dir = entry.Kind == EntryKind.Directory;
+-                if (!selection.Allows(entry.RelativePath, dir)) continue;
+-                selected.Add(entry);
+-                if (dir) pending.Push(entry.RelativePath);
+-            }
+-        }
+-        return selected;
+-    }
+     public string RootHash => Convert.ToHexString(hashes[""]);
+
+     internal TreeManifest(TreeEntry[] entries, bool hashContents)
+@@ -77,13 +36,7 @@ public sealed class TreeManifest
+             if (path != e.RelativePath || !children.TryGetValue(parent, out var siblings) || !siblings.TryAdd(path, e) ||
+                 !Enum.IsDefined(e.Kind) || e.Length < 0 || e.LastWriteUtcTicks < 0 || e.LastWriteUtcTicks > DateTime.MaxValue.Ticks)
+                 throw new InvalidDataException("Invalid or duplicate entry: " + path);
+-            if (e.Kind == EntryKind.Directory)
+-            {
+-                DirectoryCount++;
+-                children.Add(path, new(ReFS.PathComparer));
+-            }
+-            else if (e.Kind == EntryKind.File) { FileCount++; LogicalBytes = checked(LogicalBytes + e.Length); }
+-            else LinkCount++;
++            if (e.Kind == EntryKind.Directory) children.Add(path, new(ReFS.PathComparer));
+             if (e.Kind == EntryKind.File && hashContents && !ReFS.IsDigest(e.Sha256))
+                 throw new InvalidDataException("Missing content hash: " + path);
+             if (e.Kind is EntryKind.FileLink or EntryKind.DirectoryLink or EntryKind.Junction)
+@@ -94,18 +47,11 @@ public sealed class TreeManifest
+         }
+         // A parent sorts before its children. Hash bottom-up, excluding volume-specific file identities.
+         using var h = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+-        var encoded = new ArrayBufferWriter<byte>(512);
+-        using var writer = new Utf8JsonWriter(encoded);
+         foreach (string dir in children.Keys.OrderDescending(StringComparer.Ordinal))
+         {
+             foreach (var item in children[dir].Values)
+             {
+-                // Keep v1 canonical JSON and object IDs while reusing the writer and backing array.
+-                encoded.ResetWrittenCount();
+-                writer.Reset(encoded);
+-                JsonSerializer.Serialize(writer, item.FileId == null ? item : item with { FileId = null });
+-                writer.Flush();
+-                h.AppendData(encoded.WrittenSpan);
++                h.AppendData(JsonSerializer.SerializeToUtf8Bytes(item with { FileId = null }));
+                 if (item.Kind == EntryKind.Directory) h.AppendData(hashes[item.RelativePath]);
+             }
+             hashes.Add(dir, h.GetHashAndReset());
+@@ -125,9 +71,7 @@ public sealed class TreeManifest
+     public IReadOnlyList<TreeChange> CompareDirectory(string path, CancellationToken cancellationToken = default) =>
+         Compare(ReFS.CaptureManifest(path, HashContents, cancellationToken));
+
+-    public IReadOnlyList<TreeChange> Compare(TreeManifest other) => Compare(other, includeSnapshotOnly: false);
+-
+-    public IReadOnlyList<TreeChange> Compare(TreeManifest other, bool includeSnapshotOnly)
++    public IReadOnlyList<TreeChange> Compare(TreeManifest other)
+     {
+         ArgumentNullException.ThrowIfNull(other);
+         if (HashContents != other.HashContents) throw new ArgumentException("Manifest hash modes must match.", nameof(other));
+@@ -145,7 +89,6 @@ public sealed class TreeManifest
+             {
+                 var before = left?.GetValueOrDefault(name);
+                 var after = right?.GetValueOrDefault(name);
+-                if (!includeSnapshotOnly && (before?.SnapshotOnly == true || after?.SnapshotOnly == true)) continue;
+                 if (before == null || after == null || before with { FileId = null } != after with { FileId = null })
+                     changed.Add(new(name, before, after));
+                 if (before?.Kind == EntryKind.Directory || after?.Kind == EntryKind.Directory) pending.Push(name);
+@@ -163,7 +106,7 @@ public static partial class ReFS
+
+     internal static string HashFile(string path, CancellationToken ct)
+     {
+-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
++        using var file = File.OpenRead(path);
+         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+         var buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
+         try
+@@ -186,43 +129,34 @@ public static partial class ReFS
+         string root = Full(directory);
+         NoLinks(root);
+         var result = new List<TreeEntry>();
+-        var stack = new Stack<string>();
+-        stack.Push("");
++        var stack = new Stack<DirectoryInfo>();
++        stack.Push(new DirectoryInfo(root));
+         while (stack.TryPop(out var dir))
+         {
+-            DirectoryIdentities.Visit(Path.Combine(root, dir), item =>
++            foreach (var item in dir.EnumerateFileSystemInfos("*", AllEntries))
+             {
+-                string relative = Path.Combine(dir, item.Name);
+-                if (item.Link)
++                cancellationToken.ThrowIfCancellationRequested();
++                string path = item.FullName, relative = Path.GetRelativePath(root, path);
++                bool isDir = item.Attributes.HasFlag(FileAttributes.Directory);
++                Guid? identity = OperatingSystem.IsWindows() ? Native.FileIdentity(path) : null;
++                if (item.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                 {
+-                    string path = Path.Combine(root, relative);
+-                    bool isDir = item.Attributes.HasFlag(FileAttributes.Directory);
+                     var kind = IsJunction(path, isDir) ? EntryKind.Junction : isDir ? EntryKind.DirectoryLink : EntryKind.FileLink;
+                     string target = ResolveMappedLinkTarget(path, isDir, new(root, root));
+                     bool map = Path.IsPathFullyQualified(target) && Within(target, root);
+-                    result.Add(new(relative, kind, FileId: item.Id, LinkTarget: map ? Path.GetRelativePath(root, target) : target, InternalAbsolute: map));
++                    result.Add(new(relative, kind, FileId: identity, LinkTarget: map ? Path.GetRelativePath(root, target) : target, InternalAbsolute: map));
+                 }
+-                else if (item.Directory)
++                else if (item is DirectoryInfo child)
+                 {
+-                    result.Add(new(relative, EntryKind.Directory, FileId: item.Id));
+-                    stack.Push(relative);
++                    result.Add(new(relative, EntryKind.Directory, FileId: identity));
++                    stack.Push(child);
+                 }
+-                else result.Add(new(relative, EntryKind.File, item.Length, item.UtcTicks, item.Id,
+-                    Mode: OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(Path.Combine(root, relative))));
+-            }, cancellationToken);
+-        }
+-        var entries = result.ToArray();
+-        if (hashContents)
+-        {
+-            var parallel = new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) };
+-            Parallel.For(0, entries.Length, parallel, i =>
+-            {
+-                var item = entries[i];
+-                if (item.Kind == EntryKind.File)
+-                    entries[i] = item with { Sha256 = HashFile(Path.Combine(root, item.RelativePath), cancellationToken) };
+-            });
++                else result.Add(new(relative, EntryKind.File, ((FileInfo)item).Length, item.LastWriteTimeUtc.Ticks,
++                    identity, hashContents ? HashFile(path, cancellationToken) : null,
++                    Mode: OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(path)));
++            }
+         }
+         cancellationToken.ThrowIfCancellationRequested();
+-        return new(entries, hashContents);
++        return new(result.ToArray(), hashContents);
+     }
+ }

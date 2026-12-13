@@ -1,0 +1,6 @@
+mode,files,bytes,width,workers,round,stage,ms,allocated,scanned,compared,records,incremental,copied,cloned,creationMs,timestampMs,enumMs,copyMs,cloneMs
+dedup,10000,8192,100,8,-1,seed,1230.7039,4925448,,,,,,,,,,,
+dedup,10000,8192,100,8,-1,importUnique,3476.6676,36051016,,,,,,,,,,,
+dedup,10000,8192,100,8,-1,importShared,573.1707,19935784,,,,,,,,,,,
+dedup,10000,8192,100,8,-1,restoreShared,1364.3406,34760008,,,,,,,,,,,
+dedup,10000,8192,100,8,-1,hot,3185.2020,21567248,,0,,,0,81920000,844.856,176.993,0.000,0.000,1126.023

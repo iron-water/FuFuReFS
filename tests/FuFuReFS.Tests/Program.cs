@@ -8,13 +8,24 @@ var tmp = NewFixture(Path.GetTempPath());
 try
 {
     Portable(tmp);
+    FeatureChecks.Basics(tmp.CreateSubdirectory("features"));
+    FeatureChecks.Manifest(tmp.CreateSubdirectory("manifest"));
+    FeatureChecks.Tracked(tmp.CreateSubdirectory("mirror"), false);
+    FeatureChecks.Storage(tmp.CreateSubdirectory("storage"));
+    FeatureChecks.Scale(tmp.CreateSubdirectory("scale"), false);
     if (refs is null) Console.WriteLine("SKIP native block cloning (supply --refs on a real ReFS volume)");
     else
     {
         var caps = ReFS.Probe(refs);
         Check(caps.SupportsBlockCloning && caps.ClusterBytes != 0, "real ReFS required: " + caps.UnavailableReason);
         var real = NewFixture(refs);
-        try { NativeClones(real, tmp, caps, args.Contains("--quota")); }
+        try
+        {
+            NativeClones(real, tmp, caps, args.Contains("--quota"));
+            FeatureChecks.Tracked(real.CreateSubdirectory("mirror"), true);
+            FeatureChecks.Storage(real.CreateSubdirectory("storage"));
+            FeatureChecks.Scale(real.CreateSubdirectory("scale"), true);
+        }
         finally { Clean(real); }
     }
 }
@@ -112,6 +123,16 @@ static void Portable(DirectoryInfo fixture)
           File.ReadAllText(externalKeep) == "safe",
         "SyncDirectory updates changed files and removes stale entries safely");
     ReFS.DeleteDirectory(syncDst);
+
+    var store = new ContentStore(Path.Combine(fixture.FullName, "linked-store"));
+    var restored = Path.Combine(fixture.FullName, "linked-copy");
+    var manifestId = store.Import(source.FullName);
+    var view = store.OpenTree(manifestId);
+    Reject<FileNotFoundException>(() => view.OpenRead("internal"));
+    Reject<ArgumentException>(() => view.OpenRead("../data.bin"));
+    store.Materialize(manifestId, restored);
+    Check(ReFS.CaptureManifest(source.FullName, hashContents: true).CompareDirectory(restored).Count == 0,
+        "content store round trip preserves bytes, empty directories and mapped links");
 }
 
 static void NativeClones(DirectoryInfo root, DirectoryInfo other, VolumeCapabilities caps, bool quota)

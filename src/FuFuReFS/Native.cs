@@ -284,6 +284,19 @@ internal static unsafe class Native
         catch { Directory.Delete(path); throw; }
     }
 
+    internal static SafeFileHandle OpenDirectoryList(string path) => OpenLink(path, FileReadData | FileReadAttributes);
+
+    internal static Guid FileIdentity(string path)
+    {
+        using var h = OpenLink(path, FileReadAttributes);
+        Check(GetFileInformationByHandleEx(h, 18, out var info, sizeof(FileIdInfo)));
+        return info.Id;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct FileIdInfo { public ulong VolumeSerial; public Guid Id; }
+    [DllImport("kernel32", ExactSpelling = true, SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int cls, out FileIdInfo info, int size);
+
     private static SafeFileHandle OpenLink(string path, uint access)
     {
         var h = CreateFileW(LongPath(path), access, FileShareAll, 0, OpenExisting, BackupSemantics | OpenReparsePoint, 0);

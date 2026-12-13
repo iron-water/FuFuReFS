@@ -1,0 +1,163 @@
+using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace FuFuReFS.Store;
+
+public readonly record struct GenerationId(string Value)
+{
+    internal static GenerationId New() => new(Guid.NewGuid().ToString("N"));
+    internal string Key => Guid.TryParseExact(Value, "N", out var id) && id.ToString("N") == Value
+        ? Value : throw new InvalidDataException("Invalid generation identifier.");
+    public override string ToString() => Value ?? "";
+}
+
+public sealed record StoreOptions
+{
+    public CloneOptions CloneOptions { get; init; } = new();
+    public Func<string, EntryPolicy>? Policy { get; init; }
+    /// <summary>Change this identifier when the path policy changes to force a fresh index.</summary>
+    public string PolicyVersion { get; init; } = "1";
+    public int CompactEvery { get; init; } = 32;
+    public int RotateAfter { get; init; } = 8000;
+    public bool UseJournalNames { get; init; }
+    public int MaxFiles { get; init; } = int.MaxValue;
+    public long MaxLogicalBytes { get; init; } = long.MaxValue;
+}
+
+public sealed record Checkpoint(GenerationId Id, int ChangedPaths, bool Incremental, int JournalRecords, string? FallbackReason);
+public sealed record WorkspaceChanges(GenerationId From, IReadOnlyList<TreeChange> Changes, bool Incremental,
+    int JournalRecords, bool Overflow, string? FallbackReason);
+public sealed record PublishResult(bool Published, GenerationId Head, MergePlan? Plan = null)
+{
+    public string? WorkspaceUpdateError { get; init; }
+}
+public sealed record RefreshReport(GenerationId Previous, GenerationId Current, int Updated, IReadOnlyList<string> Conflicts);
+internal sealed record Item(TreeEntry Entry, GenerationId? Owner, FileAttributes Attributes, EntryPolicy Policy)
+{
+    internal string Path => Entry.RelativePath;
+    internal bool Same(Item? other) => other != null && (Entry with { FileId = null }) == (other.Entry with { FileId = null }) &&
+        Policy == other.Policy && ComparableAttributes(Attributes) == ComparableAttributes(other.Attributes);
+    private static FileAttributes ComparableAttributes(FileAttributes attributes) => attributes &
+        (FileAttributes.Hidden | FileAttributes.ReadOnly | FileAttributes.System | FileAttributes.Archive);
+}
+internal sealed record Revision(GenerationId Id, GenerationId? Parent, int Depth, UsnCursor? Cursor, Guid? RootId,
+    string PolicyVersion, Item[] Updates, string[] Removed);
+internal sealed record Binding(string Root, bool Owned, GenerationId Base, GenerationId Current, Guid? Identity);
+internal sealed record Pointer(string Name, GenerationId Id);
+
+public sealed partial class SnapshotStore
+{
+    public string Root { get; }
+    public StoreOptions Options { get; }
+    internal string PathIn(string area, string name) => Path.Combine(Root, area, name);
+    internal string Generation(GenerationId id) => PathIn("generations", id.Key);
+    internal static string Key(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    internal static string Canonical(string input)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(input);
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(input));
+    }
+    internal string WorkspaceFile(string root, string suffix) => PathIn("workspaces", Key(OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root) + suffix);
+    internal static void Write<T>(string path, T value, bool overwrite = true) =>
+        AtomicFiles.Write(path, s => JsonSerializer.Serialize(s, value), overwrite);
+    internal static T Read<T>(string path)
+    {
+        ReFS.NoLinks(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        return JsonSerializer.Deserialize<T>(stream) ?? throw new InvalidDataException(path);
+    }
+    private SnapshotStore(string root, StoreOptions options)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.CompactEvery, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.RotateAfter, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxFiles);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxLogicalBytes);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.CloneOptions.MaxParallelism, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.CloneOptions.CopyBufferBytes, 4096);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.CloneOptions.SmallFileBytes);
+        if (!Enum.IsDefined(options.CloneOptions.Mode)) throw new ArgumentOutOfRangeException(nameof(options));
+        Options = options;
+        Root = ReFS.PrivateDirectory(Canonical(root));
+        string marker = Path.Combine(Root, "format");
+        using var init = AtomicFiles.Lock(Path.Combine(Root, ".open.lock"), default);
+        string format = "FuFuReFS.Store/1/" + (OperatingSystem.IsWindows() ? "Windows" : "Unix");
+        if (!File.Exists(marker))
+        {
+            if (Directory.EnumerateFileSystemEntries(Root).Any(p => Path.GetFileName(p) != ".open.lock"))
+                throw new IOException("SnapshotStore requires a private empty directory.");
+            Write(marker, format, false);
+        }
+        if (Read<string>(marker) != format) throw new InvalidDataException("Incompatible snapshot store format.");
+        foreach (string area in new[] {"generations", "heads", "workspaces", "pins", "locks"})
+            ReFS.PrivateDirectory(Path.Combine(Root, area));
+        if (!File.Exists(PathIn("locks", "gc"))) Write(PathIn("locks", "gc"), 1, false);
+    }
+    public static SnapshotStore Open(string root, StoreOptions? options = null) => new(root, options ?? new());
+
+    // Cross-process reader lock. Checkpoints on different workspaces can overlap. Only collection is exclusive.
+    internal FileStream Enter(CancellationToken ct = default, bool exclusive = false)
+    {
+        string gate = PathIn("locks", "gc");
+        long deadline = Environment.TickCount64 + 30_000;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return new FileStream(gate, FileMode.Open, FileAccess.Read, exclusive ? FileShare.None : FileShare.Read); }
+            catch (IOException e) when ((e.HResult & 65535) is 11 or 32 or 33 && Environment.TickCount64 < deadline)
+            { ct.WaitHandle.WaitOne(25); }
+        }
+    }
+    internal string CheckRoot(string directory)
+    {
+        string root = Canonical(directory);
+        if (ReFS.Within(root, Root) || ReFS.Within(Root, root)) throw new IOException("The store and workspace must be disjoint.");
+        return root;
+    }
+    private static string BranchKey(string branch)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(branch);
+        return Key(branch);
+    }
+    private string HeadPath(string branch) => PathIn("heads", BranchKey(branch) + ".json");
+    private FileStream LockBranch(string branch, CancellationToken ct) => AtomicFiles.Lock(PathIn("locks", BranchKey(branch) + ".lock"), ct);
+    public GenerationId Head(string branch)
+    {
+        var h = Read<Pointer>(HeadPath(branch));
+        if (h.Name != branch) throw new InvalidDataException("Branch name mismatch.");
+        _ = h.Id.Key;
+        return h.Id;
+    }
+    public bool TryHead(string branch, out GenerationId id)
+    {
+        try { id = Head(branch); return true; }
+        catch (FileNotFoundException) { id = default; return false; }
+    }
+    public void CreateBranch(string branch, GenerationId from)
+    {
+        using var access = Enter();
+        using var guard = LockBranch(branch, default);
+        _ = Load(from);
+        Write(HeadPath(branch), new Pointer(branch, from), false);
+    }
+    public bool DeleteBranch(string branch, GenerationId expected)
+    {
+        using var access = Enter();
+        using var guard = LockBranch(branch, default);
+        if (Head(branch) != expected) return false;
+        File.Delete(HeadPath(branch));
+        return true;
+    }
+    public GenerationId Initialize(string branch, string source, CancellationToken ct = default)
+    {
+        using var access = Enter(ct);
+        using var guard = LockBranch(branch, ct);
+        if (File.Exists(HeadPath(branch))) throw new IOException("Branch already exists.");
+        string root = CheckRoot(source);
+        var first = Capture(root, null, null, ct);
+        ct.ThrowIfCancellationRequested();
+        Write(HeadPath(branch), new Pointer(branch, first.Revision.Id), false);
+        ReleaseIndex(first.Revision, first.Index);
+        return first.Revision.Id;
+    }
+}
