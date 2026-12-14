@@ -37,7 +37,7 @@ internal static class E1Usn
 
     public static int Run(Args args)
     {
-        args.EnsureOnly("parent", "read-target", "file-bytes", "keep");
+        args.EnsureOnly("parent", "read-target", "file-bytes", "keep", "wait");
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("E1 requires Windows and a ReFS volume.");
         string parent = args.Required("parent");
         int readTarget = args.Int("read-target", 100_000);
@@ -82,8 +82,7 @@ internal static class E1Usn
         }
 
         Csv.Header("seq", "operation", "watchedPaths", "volumeRecords", "matchedRecords",
-            "reasons", "reasonNames", "attributes", "error", "ms");
-        var cursor = ReFS.GetUsnCursor(tree);
+            "reasons", "reasonNames", "attributes", "error", "ms", "recordOrder");
         int seq = 0;
 
         void Step(string operation, Action action, string[] watch, Action? setup = null)
@@ -94,7 +93,7 @@ internal static class E1Usn
             }
             catch (Exception e)
             {
-                Csv.Write(++seq, operation, watch.Length, "", "", "", "", "", e.GetType().Name + ": " + e.Message, "");
+                Csv.Write(++seq, operation, watch.Length, "", "", "", "", "", e.GetType().Name + ": " + e.Message, "", "");
                 Console.Error.WriteLine($"{operation}: setup failed: {e.Message}");
                 return;
             }
@@ -123,7 +122,8 @@ internal static class E1Usn
             }
             Csv.Write(++seq, operation, watch.Length, batch.Records.Count, matched.Count,
                 reasons == 0 ? "" : "0x" + reasons.ToString("x8", CultureInfo.InvariantCulture),
-                Decode(reasons), attributes?.ToString() ?? "", error ?? "", timing.Ms);
+                Decode(reasons), attributes?.ToString() ?? "", error ?? "", timing.Ms,
+                string.Join(" > ", matched.Select(r => Decode(r.Reason))));
             if (error != null) Console.Error.WriteLine($"{operation}: {error}");
         }
 
@@ -189,6 +189,8 @@ internal static class E1Usn
         Step("case-only-rename", () => File.Move(P("temp/CaseName.txt"), P("temp/casename.txt")),
             ["temp/CaseName.txt", "temp/casename.txt"], () => Prepare("temp/CaseName.txt", payload));
 
+        if (args.Flag("wait")) E1JournalWait.Run(tree, ref seq);
+
         if (readTarget > 0)
         {
             try
@@ -209,13 +211,13 @@ internal static class E1Usn
                 var timing = Bench.Time(() => batch = ReFS.ReadUsnChanges(tree, readCursor));
                 int records = batch!.Records.Count;
                 Csv.Write(++seq, "read-existing-journal", readTarget, records, records,
-                    "", "", "", records >= readTarget ? "" : "fewer records than requested files", timing.Ms);
+                    "", "", "", records >= readTarget ? "" : "fewer records than requested files", timing.Ms, "");
                 Console.Error.WriteLine($"E1: read {records} volume records in {timing.Ms:F1} ms " +
                     $"({(timing.Ms > 0 ? records / timing.Ms * 1000 : 0):F0} records/s), allocations {timing.AllocatedBytes} bytes");
             }
             catch (Exception e) when (e is IOException or InvalidDataException or Win32Exception or UnauthorizedAccessException)
             {
-                Csv.Write(++seq, "read-existing-journal", readTarget, "", "", "", "", "", e.GetType().Name + ": " + e.Message, "");
+                Csv.Write(++seq, "read-existing-journal", readTarget, "", "", "", "", "", e.GetType().Name + ": " + e.Message, "", "");
                 Console.Error.WriteLine("E1 read failed; the cursor may have been lost if the journal wrapped: " + e.Message);
             }
         }

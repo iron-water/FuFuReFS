@@ -47,6 +47,8 @@ public sealed record ForkRequest
     public string? Source { get; init; }
     /// <summary>Full clone options for backends that materialize by cloning.</summary>
     public CloneOptions? CloneOptions { get; init; }
+    /// <summary>Opt in to background completion for generation-backed forks.</summary>
+    public DeferredForkOptions? Deferred { get; init; }
 }
 
 /// <summary>Result of the checkpoint action: the generation now materialized in the workspace.</summary>
@@ -83,6 +85,19 @@ public abstract class WorkspaceHandle : IAsyncDisposable
 
     /// <summary>Release the lease. Idempotent; the destroy action is the only operation that deletes files.</summary>
     public abstract ValueTask DisposeAsync();
+
+    public virtual Task EnsureMaterializedAsync(string relativePath, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        _ = ReFS.CheckedRelative(relativePath);
+        return Task.CompletedTask;
+    }
+
+    public virtual ValueTask<string> GetExecutionRootAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(Root);
+    }
 
     /// <summary>
     /// Record the generation that is now materialized. Backends call it after checkpoint, publish and restore;
@@ -252,9 +267,13 @@ public abstract class SnapshotWorkspaceBackend : IWorkspaceBackend, IWorkspaceCl
         // An existing tree seeds a new branch once; it is captured, never modified.
         if (request.Source is { Length: > 0 } source && !Store.TryHead(branch, out _))
             Store.Initialize(branch, source, cancellationToken);
-        var workspace = request.Generation is { } generation
-            ? Store.Fork(generation, request.Destination, cancellationToken)
-            : Store.Fork(branch, request.Destination, cancellationToken);
+        var workspace = (request.Generation, request.Deferred) switch
+        {
+            ({ } id, { } options) => Store.ForkDeferred(id, request.Destination, options, cancellationToken),
+            (null, { } options) => Store.ForkDeferred(branch, request.Destination, options, cancellationToken),
+            ({ } id, null) => Store.Fork(id, request.Destination, cancellationToken),
+            _ => Store.Fork(branch, request.Destination, cancellationToken)
+        };
         return ValueTask.FromResult<WorkspaceHandle>(new StoreWorkspace(this, workspace, branch));
     }
 
@@ -314,6 +333,11 @@ public abstract class SnapshotWorkspaceBackend : IWorkspaceBackend, IWorkspaceCl
         internal SnapshotWorkspaceBackend Backend { get; } = backend;
 
         internal Workspace Workspace { get; } = workspace;
+
+        public override Task EnsureMaterializedAsync(string relativePath, CancellationToken ct = default) =>
+            Workspace.EnsureMaterializedAsync(relativePath, ct);
+
+        public override ValueTask<string> GetExecutionRootAsync(CancellationToken ct = default) => Workspace.GetExecutionRootAsync(ct);
 
         internal bool Destroyed { get; private set; }
 

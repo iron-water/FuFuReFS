@@ -1,8 +1,10 @@
 # FuFuReFS 分代交付清单
 
-2026 年 12 月 13 日。对应[开发前核对表](FuFuReFS-发展规划核对.md)的编号。[使用指南](FuFuReFS-分代工作区.md)提供可执行的 C# 示例。本次只提供源码和本地验证结果。核心可单独引用，Store 依赖同版核心。代码、功能验证和性能验收分开记录。
+2026 年 12 月 14 日更新。当前开发版的格式迁移、目录增量、预热、流式合并、后台分叉和实测边界见[后续提案验收](FuFuReFS-后续提案验收.md)。[使用指南](FuFuReFS-分代工作区.md)已更新至 Store v2。核心可单独引用，Store 依赖同版核心。
 
-## 非探索项
+以下保留 2026 年 12 月 13 日首版 `e31ecff` 的交付记录与当时的测试范围，编号对应[开发前核对表](FuFuReFS-发展规划核对.md)。
+
+## 首版非探索项
 
 | 编号 | 工作区中的实现 | 验证范围或限制 |
 |---|---|---|
@@ -19,7 +21,7 @@
 
 4.4 VHDX 与 6.4 Chrix 按要求跳过。故障注入和耐久工具见 [StoreChecks](../benchmarks/StoreChecks/README.md)，只验证了构建。保留原有独立 `ContentStore` 的兼容接口。历史 LayerFS 对比见[原始测量报告](FuFuReFS-开发现状.md)，原基线重建补丁经 14 份源码 SHA-256 校验。
 
-## 本机验证
+## 首版本机验证
 
 Release 解决方案与两个实验工程均以警告视为错误编译。下表为各次运行的 PASS 行数，含不同环境对相同逻辑的复测。Windows 使用 .NET 8，WSL 用已安装的 .NET 10.0.15 运行 net8.0 测试程序集。
 
@@ -30,7 +32,7 @@ Release 解决方案与两个实验工程均以警告视为错误编译。下表
 
 FuFuCode 默认和开发版分别通过 Daemon 构建及 `05`、`08`、`output`、`concurrency` 共 182 个既有断言。开发版 `FuFuCode.Store.Tests` 另有 25 个通过项。完整 UI 和长期会话切换未做端到端验收。测试期间未改动卷配置。
 
-## FuFuCode 接入
+## FuFuCode 首版接入
 
 FuFuCode 的常规构建使用 `vendor/FuFuReFS.lock.json` 固定的源码。接入分支通过 `scripts/sync-fufurefs.ps1` 同步核心和 Store 两个程序集。原有 `7a90e3c` 依赖仅包含核心。要直接调试相邻的源码仓库，可在 FuFuCode 根目录运行以下命令。
 

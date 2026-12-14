@@ -54,20 +54,9 @@ internal static class Smoke
             report.Check(command, "head-advanced", published.Published && newHead == published.Head && newHead != expectedHead,
                 "head=" + newHead + "; result=" + published.Head + "; old=" + expectedHead);
 
-            bool stalePublished;
-            string staleDetail;
-            try
-            {
-                var stale = store.Publish(reopened, "main", expectedHead);
-                stalePublished = stale.Published;
-                staleDetail = "published=" + stale.Published + "; head=" + stale.Head;
-            }
-            catch (Exception exception)
-            {
-                stalePublished = false;
-                staleDetail = exception.GetType().Name + ": " + exception.Message;
-            }
-            report.Check(command, "stale-rejected", !stalePublished, staleDetail);
+            var stale = store.Publish(reopened, "main", expectedHead);
+            report.Check(command, "stale-rejected", !stale.Published && stale.Head == newHead,
+                "published=" + stale.Published + "; head=" + stale.Head);
             var stableHead = store.Head("main");
             report.Check(command, "stale-head", stableHead == newHead, stableHead.ToString());
             string reopenedRelease = StoreRelease.Release(reopened);

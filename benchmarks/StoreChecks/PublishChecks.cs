@@ -44,6 +44,9 @@ internal static class PublishChecks
         string label = "r" + round.ToString(CultureInfo.InvariantCulture);
         bool shared = round % 2 == 0;
         var head = store.Head("main");
+        // A later round inherits earlier winners' files. Give each round a distinct marker namespace.
+        string markerRoot = Path.Combine("markers", label);
+        string Marker(int worker) => Path.Combine(markerRoot, $"w{worker}.txt");
         var workspaces = new Workspace?[workers];
         var targets = new string[workers];
         var extra = new int[workers];
@@ -65,9 +68,8 @@ internal static class PublishChecks
                 markers[i] = "worker=" + i.ToString(CultureInfo.InvariantCulture) + ";round=" + round.ToString(CultureInfo.InvariantCulture) +
                     ";target=" + targets[i];
                 Data.Write(workspace.Root, extra[i], round + 1);
-                string markersDirectory = Path.Combine(workspace.Root, "markers");
-                Directory.CreateDirectory(markersDirectory);
-                File.WriteAllText(Path.Combine(markersDirectory, "w" + i.ToString(CultureInfo.InvariantCulture) + ".txt"), markers[i]);
+                Directory.CreateDirectory(Path.Combine(workspace.Root, markerRoot));
+                File.WriteAllText(Path.Combine(workspace.Root, Marker(i)), markers[i]);
                 workspace.Checkpoint();
             }
             catch (Exception exception)
@@ -112,29 +114,32 @@ internal static class PublishChecks
             ";exceptions=" + exceptions.ToString(CultureInfo.InvariantCulture);
         if (shared)
         {
-            report.Check(command, label + "-exclusive", successes == 1 && exceptions == attempted - 1, summary);
+            // Publish reports a stale expectation with Published=false and the observed head, not an exception.
+            report.Check(command, label + "-exclusive", attempted == workers && successes == 1 && exceptions == 0, summary);
             int winner = Array.IndexOf(published, true);
             if (winner >= 0)
             {
                 var storeHead = store.Head("main");
                 report.Check(command, label + "-head", storeHead == publishHeads[winner] && storeHead != head,
                     "head=" + storeHead + "; result=" + publishHeads[winner] + "; previous=" + head);
-                string markerPath = Path.Combine("markers", "w" + winner.ToString(CultureInfo.InvariantCulture) + ".txt");
-                bool hasMarker = Verify.Read(store, storeHead, markerPath, out string markerText);
-                report.Check(command, label + "-winner-marker", hasMarker && markerText == markers[winner], hasMarker ? markerText : markerText);
+                report.Check(command, label + "-observed-heads", publishHeads.All(id => id == storeHead),
+                    "observed=" + string.Join(',', publishHeads));
+                bool hasMarker = Verify.Read(store, storeHead, Marker(winner), out string markerText);
+                report.Check(command, label + "-winner-marker", hasMarker && markerText == markers[winner], markerText);
                 bool hasFile = Verify.Read(store, storeHead, Data.Relative(extra[winner]), out string fileText);
                 report.Check(command, label + "-winner-file", hasFile && fileText == Data.Content(extra[winner], round + 1),
-                    hasFile ? fileText : fileText);
+                    fileText);
                 string baseErrors = Verify.Generation(store, storeHead, files, _ => 0);
                 report.Check(command, label + "-base-content", baseErrors.Length == 0, baseErrors);
                 var losers = new List<string>();
                 for (int i = 0; i < workers; i++)
                 {
                     if (i == winner) continue;
-                    if (Verify.Read(store, storeHead, Path.Combine("markers", "w" + i.ToString(CultureInfo.InvariantCulture) + ".txt"), out _))
+                    if (Verify.Read(store, storeHead, Marker(i), out _))
                         losers.Add(i.ToString(CultureInfo.InvariantCulture));
                 }
-                report.Info(command, label + "-loser-markers", losers.Count == 0 ? "absent" : "present:" + string.Join(',', losers));
+                report.Check(command, label + "-loser-markers", losers.Count == 0,
+                    losers.Count == 0 ? "absent" : "present:" + string.Join(',', losers));
             }
             else
             {
@@ -151,7 +156,7 @@ internal static class PublishChecks
                 var branchHead = store.Head(targets[i]);
                 if (branchHead != publishHeads[i]) headDetail.Add(targets[i] + "=" + branchHead + "!=" + publishHeads[i]);
                 bool markerOk = Verify.Read(store, branchHead,
-                    Path.Combine("markers", "w" + i.ToString(CultureInfo.InvariantCulture) + ".txt"), out string markerText) &&
+                    Marker(i), out string markerText) &&
                     markerText == markers[i];
                 report.Check(command, label + "-marker-" + i.ToString(CultureInfo.InvariantCulture), markerOk, markerOk ? "" : markerText);
             }

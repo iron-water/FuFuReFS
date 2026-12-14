@@ -1,0 +1,4 @@
+engine,files,dirs,logicalBytes,stage,ms,clonedBytes,copiedBytes,fallbacks,verifyMismatches
+refs,1584,215,24496938,baseline,245.674,21504000,2992938,0,0
+worktree,1560,205,19040837,checkout,897.830,0,0,0,
+robocopy,1584,215,24496938,mirror,1599.173,0,0,0,0

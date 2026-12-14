@@ -42,7 +42,7 @@ internal static class E3BuildCache
         {
             Mode = CloneMode.RequireBlockClone,
             MaxParallelism = new CloneOptions().MaxParallelism,
-            Exclude = excludes,
+            // Only filter the input. Subsequent copies must include bin/obj/target from the first build.
         };
         Csv.Header("stage", "path", "ms", "allocated", "clonedBytes", "copiedBytes", "exitCode",
             "outputLines", "hitPattern", "timedOut", "templateMetadataMismatches", "log");
@@ -56,7 +56,7 @@ internal static class E3BuildCache
             // The first copy may cross volumes if the source is elsewhere; subsequent workspaces are
             // cloned from this ReFS-resident template and therefore use block cloning.
             templateTiming = Bench.Time(() => templateReport = ReFS.CloneDirectory(source, template,
-                cloneOptions with { Mode = CloneMode.Auto }));
+                cloneOptions with { Mode = CloneMode.Auto, Exclude = excludes }));
         }
         catch (Exception e)
         {

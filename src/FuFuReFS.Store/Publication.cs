@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-
 namespace FuFuReFS.Store;
 
 public sealed partial class SnapshotStore
@@ -9,68 +7,48 @@ public sealed partial class SnapshotStore
     public MergePlan PlanMerge(GenerationId baseline, GenerationId ours, GenerationId theirs, MergeRules rules)
     {
         using var access = Enter();
-        return MergePlanner.Plan(Tracked(Load(baseline)), Tracked(Load(ours)), Tracked(Load(theirs)), rules);
+        return Plan(baseline, Load(baseline), LoadAvailable(ours), LoadAvailable(theirs), rules);
+    }
+
+    public MergePlan PlanMerge(GenerationId ours, GenerationId theirs, MergeRules rules)
+    {
+        using var access = Enter();
+        var baseline = MergeBase(ours, theirs, default);
+        return Plan(baseline, Load(baseline), LoadAvailable(ours), LoadAvailable(theirs), rules);
+    }
+
+    private MergePlan Plan(GenerationId baseline, DirectoryIndex original, DirectoryIndex ours, DirectoryIndex theirs, MergeRules rules, CancellationToken ct = default)
+    {
+        var plan = MergePlanner.Plan(Tracked(original), Tracked(ours), Tracked(theirs), rules);
+        return GuardMerge(plan, rules, original, ours, theirs, File.Exists(ExpiredPath(baseline)), ct);
     }
 
     /// <summary>Publishes the latest completed checkpoint. A stale expectation always fails, even with merge rules.</summary>
+    /// <remarks>Planning, content callbacks and candidate creation run outside the branch lock. A competing writer
+    /// may win the final head check. Retry against the new head. The unreferenced candidate is swept by the next GC.
+    /// The shared store lock spans this work, so exclusive garbage collection and backup planning wait.</remarks>
     public PublishResult Publish(Workspace ws, string branch, GenerationId expected, MergeRules? merge = null, CancellationToken ct = default)
     {
         if (!ReferenceEquals(ws.Store, this)) throw new ArgumentException("Foreign workspace.", nameof(ws));
         lock (ws.Gate)
         {
-            ws.CheckOpen();
+            ws.CheckOpen(ct);
             using var access = Enter(ct);
             var observed = Head(branch);
             if (observed != expected) return new(false, observed);
             var candidate = ws.Current;
             MergePlan? plan = null;
-            if (ws.Base != observed && merge != null)
+            if (ws.Base != observed && ws.Current != observed && merge != null)
             {
-                var original = Load(ws.Base);
-                var ours = Load(ws.Current);
-                var theirs = Load(observed);
-                plan = MergePlanner.Plan(Tracked(original), Tracked(ours), Tracked(theirs), merge);
+                var baseline = MergeBase(ws.Current, observed, ct);
+                var original = Load(baseline);
+                var ours = LoadAvailable(ws.Current);
+                var theirs = LoadAvailable(observed);
+                plan = Plan(baseline, original, ours, theirs, merge, ct);
                 if (plan.HasConflicts) return new(false, observed, plan);
-                var merged = new DirectoryIndex();
-                var generated = new Dictionary<string, byte[]>(ReFS.PathComparer);
-                var id = GenerationId.New();
-                foreach (var e in plan.Entries)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    string path = e.RelativePath;
-                    if (e.Strategy == MergeStrategy.Regenerate) continue; // The caller consumes the plan and rebuilds these outputs.
-                    if (e.Strategy == MergeStrategy.ContentMerge)
-                    {
-                        byte[]? Content(DirectoryIndex tree)
-                        {
-                            if (!tree.Items.TryGetValue(path, out var item)) return null;
-                            string src = Source(item);
-                            ReFS.NoLinks(src);
-                            return File.ReadAllBytes(src);
-                        }
-                        var data = merge.MergeContent(new(path, Content(original), Content(ours), Content(theirs))).Content;
-                        if (data == null) continue;
-                        generated.Add(path, data);
-                        var template = ours.Items[path];
-                        var entry = template.Entry with { FileId = null, Length = data.LongLength, LastWriteUtcTicks = DateTime.UtcNow.Ticks,
-                            Sha256 = Convert.ToHexString(SHA256.HashData(data)) };
-                        merged.Set(path, template with { Entry = entry, Owner = id });
-                    }
-                    else merged.Set(path, (e.Strategy == MergeStrategy.Ours ? ours : theirs).Items.GetValueOrDefault(path));
-                }
-                foreach (var item in ours.Items.Values.Where(i => i.Policy == EntryPolicy.SnapshotOnly).OrderBy(i => i.Path.Length))
-                {
-                    var parent = Path.GetDirectoryName(item.Path)!;
-                    if ((parent.Length == 0 || merged.Items.GetValueOrDefault(parent)?.Entry.Kind == EntryKind.Directory) &&
-                        merge.Match(item.Path) != MergeStrategy.Regenerate && !merged.Items.ContainsKey(item.Path))
-                        merged.Set(item.Path, item);
-                }
-                if (merged.FileCount > Options.MaxFiles || merged.Bytes > Options.MaxLogicalBytes)
-                    throw new NotSupportedException("Merged tree exceeds configured store limits.");
-                _ = merged.Tree();
-                var r = new Revision(id, null, 0, null, null, Options.PolicyVersion, merged.Items.Values.OrderBy(i => i.Path, StringComparer.Ordinal).ToArray(), []);
-                Save(r, (item, dest) => File.WriteAllBytes(dest, generated[item.Path]), ct);
-                candidate = id;
+                candidate = GenerationId.New();
+                var rejected = BuildMerge(candidate, ws.Current, observed, plan, merge, original, ours, theirs, ct);
+                if (rejected != null) return new(false, observed, rejected);
             }
             // Never execute an external content merger or copy a tree while holding a branch lock.
             using var guard = LockBranch(branch, ct);
@@ -94,9 +72,10 @@ public sealed partial class SnapshotStore
     {
         lock (ws.Gate)
         {
+            ws.CheckOpen(ct);
             using var access = Enter(ct);
             var original = Load(ws.Base);
-            var theirs = Load(newer);
+            var theirs = LoadAvailable(newer);
             var undo = ws.Capture(ct);
             var mine = undo.Index;
             var plan = MergePlanner.Plan(original.Tree(), mine.Tree(), theirs.Tree(), new());
@@ -113,7 +92,8 @@ public sealed partial class SnapshotStore
             _ = target.Tree();
             PinInternal(undo.Report.Id);
             int changed = Apply(ws.Root, mine, target, ct);
-            var refreshed = ws.Capture(ct);
+            // Only a complete refresh incorporates the remote history. A partial refresh must keep conflicts pending.
+            var refreshed = ws.Capture(ct, conflicts.Length == 0 ? newer : null);
             if (conflicts.Length == 0) ws.Advance(refreshed.Report.Id, newer);
             return new(undo.Report.Id, refreshed.Report.Id, changed, conflicts);
         }

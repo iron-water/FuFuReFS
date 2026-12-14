@@ -35,21 +35,13 @@ public enum MergeStrategy
     Conflict,
 }
 
-/// <summary>
-/// Content handed to <see cref="MergeRules.ContentMerger"/>. A null side means the path is absent on that side; a
-/// path that exists but is not a regular file is never offered to the merger.
-/// </summary>
-public sealed record MergeInput(string RelativePath, byte[]? Base, byte[]? Ours, byte[]? Theirs);
+/// <summary>Borrowed read-only streams and a forward-only sink, valid only during the callback.
+/// Base is null for two independent additions. The callback must not close the supplied streams.</summary>
+public sealed record MergeInput(string RelativePath, Stream? Base, Stream Ours, Stream Theirs, Stream Output,
+    CancellationToken CancellationToken = default);
 
-/// <summary>Content produced by a content merger. A null <see cref="Content"/> deletes the path.</summary>
-public sealed record MergeOutput(byte[]? Content)
-{
-    /// <summary>Deletes the merged path.</summary>
-    public static MergeOutput Delete { get; } = new((byte[]?)null);
-
-    /// <summary>True when the merge result is a deletion.</summary>
-    public bool IsDelete => Content is null;
-}
+/// <summary>Written accepts the bytes already written to Output, including a zero-length file.</summary>
+public enum MergeOutput { Conflict, Written, Delete }
 
 /// <summary>One ordered path-glob rule.</summary>
 public sealed record MergeRule(string Pattern, MergeStrategy Strategy);
@@ -82,10 +74,18 @@ public sealed class MergeRules
     public IReadOnlyList<MergeRule> Rules => rules;
 
     /// <summary>
-    /// Supplies merged content for paths whose strategy is <see cref="MergeStrategy.ContentMerge"/>. The planner does
-    /// not read content, so it only records the strategy; the owner of the blobs calls <see cref="MergeContent"/>.
+    /// Supplies merged content for paths whose strategy is <see cref="MergeStrategy.ContentMerge"/>. Store planning
+    /// checks the inputs first. Publication invokes the callback only after all planning conflicts are resolved.
     /// </summary>
     public Func<MergeInput, MergeOutput>? ContentMerger { get; set; }
+
+    private long maxContentBytes = 8L * 1024 * 1024;
+    /// <summary>Per-input and output bound for content merges. Zero accepts only empty files.</summary>
+    public long MaxContentBytes
+    {
+        get => maxContentBytes;
+        set { ArgumentOutOfRangeException.ThrowIfNegative(value); maxContentBytes = value; }
+    }
 
     internal int Count => patterns.Count;
 
@@ -118,7 +118,7 @@ public sealed class MergeRules
         ArgumentNullException.ThrowIfNull(input);
         var merger = ContentMerger ?? throw new InvalidOperationException("ContentMerge requires MergeRules.ContentMerger.");
         var output = merger(input);
-        if (output is null) throw new InvalidOperationException("The content merger returned null; return MergeOutput with null Content to delete the path.");
+        if (!Enum.IsDefined(output)) throw new InvalidOperationException("Unknown merge result.");
         return output;
     }
 
@@ -160,15 +160,17 @@ public sealed class MergePlan
         Entries = entries;
         index = new(entries.Count, MergePlanner.PathComparer);
         var changes = new List<MergePlanEntry>();
-        int conflicts = 0;
+        int conflicts = 0, contentMerges = 0;
         foreach (var entry in entries)
         {
             index[entry.RelativePath] = entry;
             if (entry.Strategy == MergeStrategy.Conflict) conflicts++;
+            if (entry.Strategy == MergeStrategy.ContentMerge) contentMerges++;
             if (!entry.IsUnchanged) changes.Add(entry);
         }
         Changes = changes.AsReadOnly();
         ConflictCount = conflicts;
+        ContentMergeCount = contentMerges;
     }
 
     /// <summary>Every path of base, ours and theirs in ordinal order, so a parent always precedes its children.</summary>
@@ -179,6 +181,9 @@ public sealed class MergePlan
 
     /// <summary>Number of entries whose strategy is <see cref="MergeStrategy.Conflict"/>.</summary>
     public int ConflictCount { get; }
+
+    /// <summary>Paths selected for content callbacks in this plan. Count separately from actual invocation attempts.</summary>
+    public int ContentMergeCount { get; }
 
     /// <summary>True when at least one path must be resolved by the caller.</summary>
     public bool HasConflicts => ConflictCount > 0;
@@ -198,7 +203,7 @@ public sealed class MergePlan
 }
 
 /// <summary>
-/// Three-way planner over tree manifests. Work is linear in the size of the three manifests, allocation is bounded by
+/// Three-way planner over tree manifests. The path union is sorted, and working memory is proportional to
 /// the plan itself, and nothing is read from or written to the file system. Content merging is delegated to
 /// <see cref="MergeRules.ContentMerger"/> and regenerated paths are left to the caller, so a plan is a description of
 /// the merged tree rather than an application of it.
@@ -334,9 +339,9 @@ internal static class MergePlanner
                 // Links carry no write time, so a tie falls back to ours; equal ticks also favour ours.
                 return theirs.LastWriteUtcTicks > ours.LastWriteUtcTicks ? MergeStrategy.Theirs : MergeStrategy.Ours;
             case MergeStrategy.ContentMerge:
-                if (ours.Kind != EntryKind.File)
+                if (ours.Kind != EntryKind.File || baseline is { Kind: not EntryKind.File })
                 {
-                    detail = $"Only regular files can be content-merged; both sides have {ours.Kind}.";
+                    detail = "Only regular files can be content-merged.";
                     return MergeStrategy.Conflict;
                 }
                 if (!contentMergeAvailable)

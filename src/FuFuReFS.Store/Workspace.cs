@@ -15,7 +15,8 @@ public sealed partial class SnapshotStore
         {
             if (spare is { } value && value.Revision.Id == id) { spare = null; return value; }
         }
-        return (ReadRevision(id), Load(id));
+        var revision = ReadRevision(id);
+        return (revision, Load(revision));
     }
 
     public Workspace Fork(string branch, string destination, CancellationToken ct = default) =>
@@ -26,14 +27,14 @@ public sealed partial class SnapshotStore
         Connect(directory, branch, false, ct);
     public Workspace OpenWorkspace(string directory) => Connect(directory, null, false, default);
 
-    internal void PrepareFork(GenerationId id, string destination, CancellationToken ct)
+    internal DirectoryIndex PrepareFork(GenerationId id, string destination, CancellationToken ct)
     {
         using var access = Enter(ct);
         var path = CheckRoot(destination);
         ReFS.NoLinks(Path.GetDirectoryName(path)!);
-        var target = Load(id);
+        var target = LoadAvailable(id);
         Native.NewDirectory(path);
-        try { Apply(path, new(), target, ct); }
+        try { Apply(path, new(), target, ct); return target; }
         catch { ReFS.DeleteDirectory(path); throw; }
     }
 
@@ -54,6 +55,7 @@ public sealed partial class SnapshotStore
             {
                 ReFS.NoLinks(root);
                 binding = Read<Binding>(state);
+                if (binding.Incomplete) throw new IncompleteForkException(root);
                 if (!ReFS.PathComparer.Equals(binding.Root, root) || Identity(root) != binding.Identity)
                     throw new IOException("Workspace root replaced.");
             }
@@ -64,7 +66,7 @@ public sealed partial class SnapshotStore
                 var id = branch == null ? prepared!.Value : Head(branch);
                 if (fork)
                 {
-                    var target = Load(id);
+                    var target = LoadAvailable(id);
                     ReFS.NoLinks(Path.GetDirectoryName(root) ?? throw new IOException("Cannot fork a volume root."));
                     Native.NewDirectory(root);
                     created = true;
@@ -91,7 +93,9 @@ public sealed partial class SnapshotStore
         using var access = Enter(ct);
         string root = CheckRoot(directory);
         using var lease = AtomicFiles.Lock(WorkspaceFile(root, ".lease"), ct);
-        File.Delete(WorkspaceFile(root, ".json"));
+        var state = WorkspaceFile(root, ".json");
+        if (File.Exists(state) && Read<Binding>(state).Incomplete) throw new IncompleteForkException(root);
+        File.Delete(state);
     }
 
     private const FileAttributes PortableFlags = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System | FileAttributes.Archive;
@@ -111,38 +115,46 @@ public sealed partial class SnapshotStore
             })) throw new IOException("Workspace changed during update: " + item.Path);
     }
 
-    internal int Apply(string root, DirectoryIndex before, DirectoryIndex after, CancellationToken ct)
+    // Each reservation persists an owner's rotation state. Share these reservations across deferred copy batches.
+    internal Dictionary<string, string> ReserveCopies(IEnumerable<Item> files, uint cluster, CancellationToken ct)
+    {
+        var sources = new Dictionary<string, string>(ReFS.PathComparer);
+        if (cluster == 0) return sources;
+        long threshold = Math.Max((long)cluster, Options.CloneOptions.SmallFileBytes);
+        foreach (var group in files.Where(i => i.Owner.HasValue && i.Entry.Length >= threshold).GroupBy(i => i.Owner!.Value))
+        {
+            ct.ThrowIfCancellationRequested();
+            Rotation.Reserve(Generation(group.Key), group, sources, Options.RotateAfter, ct);
+        }
+        return sources;
+    }
+
+    internal int Apply(string root, DirectoryIndex before, DirectoryIndex after, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? reservations = null, bool privateCopy = false)
     {
         // Never recursively delete a directory during restore. An ignored or newly created child blocks removal.
         var remove = before.Items.Values.Where(i => !i.Same(after.Items.GetValueOrDefault(i.Path)) && PolicyOf(i.Path) != EntryPolicy.Exclude).ToArray();
         var add = after.Items.Values.Where(i => !i.Same(before.Items.GetValueOrDefault(i.Path)) && PolicyOf(i.Path) != EntryPolicy.Exclude).ToArray();
-        var copies = add.Where(i => i.Owner != null).GroupBy(i => i.Owner!.Value).ToArray();
-        var sources = new Dictionary<string, string>(ReFS.PathComparer);
+        var copies = add.Where(i => i.Owner.HasValue).ToArray();
         var options = FileOptions;
         uint cluster = copies.Length == 0 ? 0 : ReFS.ClusterForTree(Root, root, options.Mode);
-        long cloneThreshold = Math.Max((long)cluster, options.SmallFileBytes);
-        foreach (var group in copies)
+        reservations ??= ReserveCopies(copies, cluster, ct);
+        var sources = new Dictionary<string, string>(copies.Length, ReFS.PathComparer);
+        foreach (var item in copies)
         {
             ct.ThrowIfCancellationRequested();
-            foreach (var i in group)
-            {
-                string source = Source(i);
-                ReFS.NoLinks(source);
-                if (new FileInfo(source).Length != i.Entry.Length) throw new InvalidDataException("Invalid source: " + i.Path);
-                sources.Add(i.Path, source);
-            }
-            if (cluster == 0) continue;
-            var eligible = group.Where(i => i.Entry.Length >= cloneThreshold).Select(i => i.Path).ToArray();
-            if (eligible.Length == 0) continue;
-            foreach (var pair in Rotation.Reserve(Generation(group.Key), eligible, Options.RotateAfter, ct))
-                sources[pair.Key] = pair.Value;
+            string source = reservations.TryGetValue(item.Path, out var reserved) ? reserved : Source(item);
+            ReFS.NoLinks(source);
+            if (new FileInfo(source).Length != item.Entry.Length) throw new InvalidDataException("Invalid source: " + item.Path);
+            sources.Add(item.Path, source);
         }
         // Validate every replacement before deleting any live content. A fork has no prior work at risk.
-        if (remove.Length > 0)
-            foreach (var file in add.Where(i => i.Owner.HasValue))
+        if (!privateCopy && remove.Length > 0)
+            foreach (var file in copies)
                 if (ReFS.HashFile(sources[file.Path], ct) != file.Entry.Sha256)
                     throw new InvalidDataException("Corrupt generation file: " + file.Path);
-        foreach (var old in remove) VerifyLive(root, old, ct);
+        // Live workspaces need preflight validation before any deletion. A failed private warm copy is discarded.
+        if (!privateCopy) foreach (var old in remove) VerifyLive(root, old, ct);
         foreach (var old in remove.OrderByDescending(i => i.Path.Length))
         {
             ct.ThrowIfCancellationRequested();
@@ -161,7 +173,7 @@ public sealed partial class SnapshotStore
             if (before.Items.TryGetValue(item.Path, out var old) && old.Entry.Kind == EntryKind.Directory && old.Path == item.Path) continue;
             Native.NewDirectory(full);
         }
-        Parallel.ForEach(add.Where(i => i.Owner.HasValue),
+        Parallel.ForEach(copies,
             new ParallelOptions { MaxDegreeOfParallelism = Options.CloneOptions.MaxParallelism, CancellationToken = ct },
             () => new ReFS.ManifestCopyWorker(cluster, options), (i, _, worker) =>
             {
@@ -193,7 +205,7 @@ public sealed partial class SnapshotStore
 }
 
 /// <summary>One writer at a time. Pause all workspace writers until the operation completes.</summary>
-public sealed class Workspace : IDisposable, IAsyncDisposable
+public sealed partial class Workspace : IDisposable, IAsyncDisposable
 {
     private Binding binding;
     private FileStream? lease;
@@ -205,7 +217,12 @@ public sealed class Workspace : IDisposable, IAsyncDisposable
     public GenerationId Base => binding.Base;
     public GenerationId Current => binding.Current;
     internal Workspace(SnapshotStore store, Binding state, FileStream handle) => (Store, binding, lease) = (store, state, handle);
-    internal void CheckOpen()
+    internal void CheckOpen(CancellationToken ct = default)
+    {
+        CheckIdentity();
+        if (fill != null) fill.Completion.WaitAsync(ct).GetAwaiter().GetResult();
+    }
+    private void CheckIdentity()
     {
         ObjectDisposedException.ThrowIf(lease == null, this);
         ReFS.NoLinks(Root);
@@ -218,12 +235,12 @@ public sealed class Workspace : IDisposable, IAsyncDisposable
         binding = next;
         if (revision?.Id != current) { index = null; revision = null; }
     }
-    internal CaptureResult Capture(CancellationToken ct)
+    internal CaptureResult Capture(CancellationToken ct, GenerationId? mergedParent = null)
     {
-        CheckOpen();
+        CheckOpen(ct);
         var (prior, old) = index != null && revision != null ? (revision, index) : Store.AcquireIndex(Current);
         index = null; // Do not retain mutations of an unpublished index after cancellation or failure.
-        var result = Store.Capture(Root, prior, old, ct);
+        var result = Store.Capture(Root, prior, old, ct, mergedParent);
         ct.ThrowIfCancellationRequested();
         Advance(result.Report.Id);
         index = result.Index;
@@ -235,7 +252,7 @@ public sealed class Workspace : IDisposable, IAsyncDisposable
     {
         lock (Gate)
         {
-            CheckOpen();
+            CheckOpen(ct);
             using var access = Store.Enter(ct);
             if (index == null || revision == null) (revision, index) = Store.AcquireIndex(Current);
             return Store.Inspect(Root, revision, index, ct);
@@ -245,6 +262,7 @@ public sealed class Workspace : IDisposable, IAsyncDisposable
     {
         lock (Gate)
         {
+            CheckOpen(ct);
             using var access = Store.Enter(ct);
             return Capture(ct).Report;
         }
@@ -253,9 +271,9 @@ public sealed class Workspace : IDisposable, IAsyncDisposable
     {
         lock (Gate)
         {
-            CheckOpen();
+            CheckOpen(ct);
             using var access = Store.Enter(ct);
-            var target = Store.Load(id);
+            var target = Store.LoadAvailable(id);
             var undo = Capture(ct);
             Store.PinInternal(undo.Revision.Id);
             Store.Apply(Root, undo.Index, target, ct);
@@ -278,7 +296,9 @@ public sealed class Workspace : IDisposable, IAsyncDisposable
     {
         lock (Gate)
         {
-            CheckOpen();
+            CheckIdentity();
+            ct.ThrowIfCancellationRequested();
+            fill?.CancelAndDrain();
             using var access = Store.Enter(ct);
             // Attached roots belong to the caller. Destroy only their resume record.
             if (binding.Owned) ReFS.DeleteDirectory(Root, cancellationToken: ct);
@@ -290,9 +310,15 @@ public sealed class Workspace : IDisposable, IAsyncDisposable
     {
         lock (Gate)
         {
+            fill?.Release();
+            fill = null;
             if (index != null && revision != null) Store.ReleaseIndex(revision, index);
             lease?.Dispose(); lease = null; index = null; revision = null;
         }
     }
-    public ValueTask DisposeAsync() { Dispose(); return default; }
+    public async ValueTask DisposeAsync()
+    {
+        try { if (fill is { } pending) await pending.Completion.ConfigureAwait(false); }
+        finally { Dispose(); }
+    }
 }

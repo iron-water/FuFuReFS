@@ -10,6 +10,12 @@ string parent = args switch
 string root = Directory.CreateDirectory(Path.Combine(parent, "ff-history-" + Guid.NewGuid().ToString("N"))).FullName;
 try
 {
+    await DeferredChecks.Run(Path.Combine(root, "deferred"));
+    HistoryChecks.Run(Path.Combine(root, "history"));
+    MergeChecks.Run(Path.Combine(root, "streaming"));
+    MoveChecks.Run(Path.Combine(root, "moves"), args.Length > 0);
+    DirectoryDeltaChecks.Run(Path.Combine(root, "directory-delta"), args.Length > 0);
+    await WarmAdvanceChecks.Run(Path.Combine(root, "warm-advance"));
     StoreCases.Run(root);
     string Dir(string name) => Path.Combine(root, "integration-" + name);
     var store = SnapshotStore.Open(Dir("store"), new() { CompactEvery = 2, RotateAfter = 2 });

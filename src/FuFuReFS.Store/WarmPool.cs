@@ -14,21 +14,22 @@ namespace FuFuReFS.Store;
 /// <para>
 /// A warm pool keeps a bounded number of ready-made fork directories so that
 /// <see cref="WarmPool.RentAsync(string, CancellationToken)"/> can usually rename one into place instead of waiting for a
-/// full tree clone. Warm entries are ordinary directories created by <see cref="SnapshotStore.Fork(string, string, CancellationToken)"/>;
-/// the preparation lease is released immediately. A rent therefore has the same observable result as a direct fork,
+/// full tree clone. Warm entries are private directories with no workspace binding until they are adopted.
+/// A rent has the same observable result as a direct fork,
 /// but starts from an already materialized tree.
 /// </para>
 /// <para>
 /// Warming is optional. Set <see cref="Enabled"/> to <c>false</c> to turn the pool into a direct-fork helper, or pass
 /// <c>preferWarm: false</c> for a single rent. Warm requests are bounded by <see cref="MaxConcurrency"/> build slots and
 /// a <see cref="QueueLimit"/>. Requests beyond the bound are skipped with <see cref="WarmPoolReport.Skipped"/> instead of
-/// building an unbounded background queue. Rents never wait for a warm entry: when no compatible entry exists they fork
-/// directly, which cannot be slower than waiting for the same fork to finish.
+/// building an unbounded background queue. A rent may synchronously update one idle entry in a free build slot.
+/// Updating a large file can cost more than a direct fork. Use preferWarm=false to bypass that work.
 /// </para>
 /// <para>
 /// The pool only reclaims paths below the unique private directory it created (<c>pool-&lt;guid&gt;</c> below
 /// <see cref="Directory"/>). It never deletes a caller directory, a store generation, or a path that merely looks similar.
-/// Stale entries are evicted whenever the branch head changes, on <see cref="WarmPool.EvictStale"/> and on dispose.
+/// An entry that no longer matches the branch head is rolled forward when a warm request can apply the delta cheaply,
+/// and is otherwise deleted and rebuilt; <see cref="WarmPool.EvictStale"/> and dispose delete it directly.
 /// </para>
 /// </remarks>
 public sealed record WarmPoolOptions
@@ -53,6 +54,15 @@ public sealed record WarmPoolOptions
     public int QueueLimit { get; init; } = 16;
 
     /// <summary>
+    /// Largest fraction of entries that may differ between an idle entry and the current branch head before the entry is
+    /// discarded and rebuilt instead of rolled forward in place. The fraction is the number of changed manifest entries
+    /// (directories included) over the number of entries in the new head: a change of one file in a ten entry tree is
+    /// <c>0.1</c>. Zero rebuilds on any change. Many deletions can exceed even a ratio of one. A roll forward uses a
+    /// <see cref="WarmPoolOptions.MaxConcurrency"/> build slot, so it never adds fork concurrency.
+    /// </summary>
+    public double AdvanceRatio { get; init; } = 0.2;
+
+    /// <summary>
     /// Rewrite internal absolute links after a pooled directory is renamed to its final destination. This is equivalent to
     /// calling <c>ReFS.RebaseLinksAfterMove(destination, poolEntry)</c>. Disable only when the tree cannot contain internal
     /// absolute links.
@@ -64,22 +74,32 @@ public sealed record WarmPoolOptions
         if (Capacity < 0) throw new ArgumentOutOfRangeException(nameof(Capacity), "Capacity must not be negative.");
         if (MaxConcurrency < 1) throw new ArgumentOutOfRangeException(nameof(MaxConcurrency), "MaxConcurrency must be at least one.");
         if (QueueLimit < 0) throw new ArgumentOutOfRangeException(nameof(QueueLimit), "QueueLimit must not be negative.");
+        if (double.IsNaN(AdvanceRatio) || AdvanceRatio < 0 || AdvanceRatio > 1)
+            throw new ArgumentOutOfRangeException(nameof(AdvanceRatio), "AdvanceRatio must be between zero and one.");
     }
 }
 
 /// <summary>Result of a <see cref="WarmPool.WarmAsync(int, CancellationToken)"/> request.</summary>
 public readonly record struct WarmPoolReport(int Built, int Evicted, int Ready, bool Skipped, string? Reason)
 {
+    public int Advanced { get; init; }
     /// <summary>True when the request was accepted, even if capacity was already full.</summary>
     public bool Completed => !Skipped;
 
     /// <summary>True when at least one new entry was built by this request.</summary>
     public bool Warmed => Built > 0;
+
+    /// <summary>True when at least one idle entry was rolled forward to the current head by this request.</summary>
+    public bool RolledForward => Advanced > 0;
 }
 
 /// <summary>Point-in-time counters for diagnostics and tests.</summary>
 public readonly record struct WarmPoolSnapshot(bool Enabled, string Branch, int Ready, int Capacity,
-    int PendingWarmRequests, long Built, long Adopted, long Evicted, long ColdRents, long QueueRejected);
+    int PendingWarmRequests, long Built, long Adopted, long Evicted, long ColdRents, long QueueRejected)
+{
+    public long Advanced { get; init; }
+    public long AdvanceFailed { get; init; }
+}
 
 /// <summary>
 /// A branch-scoped supply of pre-built fork directories. See <see cref="WarmPoolOptions"/> for the exact behavior.
@@ -106,15 +126,21 @@ public readonly record struct WarmPoolSnapshot(bool Enabled, string Branch, int 
 /// <para><b>Behavior and limits</b></para>
 /// <list type="bullet">
 /// <item>An entry is built from one observed branch head. When <c>Head(branch)</c> advances, entries from older
-/// generations are deleted and never handed out. A rent is a fork at the head observed when the entry was built, just
-/// like a direct fork that started at that moment; a publish racing with the rent is not synchronized.</item>
+/// generations are never handed out. A warm request (or the refill it schedules) rolls such an entry forward in place when
+/// the generation delta is at most <see cref="WarmPoolOptions.AdvanceRatio"/> of the entries in the new head, and discards
+/// it so it is rebuilt from the current head otherwise. A roll forward takes a build slot, verifies every entry it removes
+/// against kind, timestamp and content hash (manifest file identities describe the directory the generation was captured
+/// from, not a copy), re-reads the head afterwards, and discards the entry when it is cancelled, fails or falls further
+/// behind. <see cref="WarmPool.EvictStale"/> stays a hard drop. A rent is a fork at the head observed when the entry was
+/// built or rolled forward, just like a direct fork that started at that moment; a publish racing with the rent is not
+/// synchronized.</item>
 /// <item>Rent prefers a ready entry, moves it to the destination, rewrites internal absolute links, and calls
 /// <see cref="SnapshotStore.Attach(string, string, CancellationToken)"/> to bind the moved tree. When the move, rebase,
 /// or attach fails, the freshly moved directory is removed and the rent falls back to a direct fork. Cancellation during
 /// these steps removes the unpublishable copy and rethrows from the direct fork.</item>
 /// <item>Pool entries are only renamed on the same volume. A cross-volume destination discards the entry and forks
 /// directly instead.</item>
-/// <item>Dispose cancels pending warm requests, waits up to ten seconds for in-flight pool operations, deletes idle
+/// <item>Dispose signals cancellation and waits for in-flight pool operations to drain, deletes idle
 /// entries and the private pool directory, then stops. It never deletes a destination, a lease, or the store itself.
 /// Dispose after all rents have returned their leases.</item>
 /// <item>Warm directories consume real space: up to <see cref="WarmPoolOptions.Capacity"/> full trees. They are not
@@ -138,11 +164,17 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
     private int disposed;
     private int refilling;
     private int warmRequests;
+    private int advancing;
     private long built;
     private long adopted;
     private long evicted;
     private long coldRents;
     private long queueRejected;
+    private long advanced;
+    private long advanceFailed;
+
+    /// <summary>How many times one idle entry may follow a moving head before it is rebuilt instead.</summary>
+    private const int MaxRollForwardAttempts = 3;
 
     /// <summary>
     /// Creates a pool for <paramref name="branch"/>. Construction does not clone anything; call
@@ -186,7 +218,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
     /// <summary>Whether pre-building is enabled.</summary>
     public bool Enabled => options.Enabled;
 
-    /// <summary>Current number of idle entries.</summary>
+    /// <summary>Current number of idle entries, older generations included until they are rolled forward or evicted.</summary>
     public int ReadyCount
     {
         get { lock (gate) return ready.Count; }
@@ -199,13 +231,16 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         {
             return new WarmPoolSnapshot(options.Enabled, branch, ready.Count, options.Capacity, Volatile.Read(ref warmRequests),
                 Interlocked.Read(ref built), Interlocked.Read(ref adopted), Interlocked.Read(ref evicted),
-                Interlocked.Read(ref coldRents), Interlocked.Read(ref queueRejected));
+                Interlocked.Read(ref coldRents), Interlocked.Read(ref queueRejected))
+                { Advanced = Interlocked.Read(ref advanced), AdvanceFailed = Interlocked.Read(ref advanceFailed) };
         }
     }
 
     /// <summary>
     /// Builds up to <paramref name="count"/> idle entries. Returns a skipped report when warming is disabled, capacity is
-    /// zero, or the bounded build queue is full. Cancellation deletes entries built by the cancelled request and rethrows.
+    /// zero, or the bounded build queue is full. Idle entries from an older head are rolled forward first when
+    /// <see cref="WarmPoolOptions.AdvanceRatio"/> allows it, and are rebuilt from the current head otherwise. Cancellation
+    /// deletes entries touched by the cancelled request and rethrows.
     /// </summary>
     public async ValueTask<WarmPoolReport> WarmAsync(int count = 1, CancellationToken cancellationToken = default)
     {
@@ -221,10 +256,12 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
             return new WarmPoolReport(0, 0, ReadyCount, Skipped: true, "queue-full");
         }
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
-        Enter();
+        bool entered = false;
         try
         {
+            Enter();
+            entered = true;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
             await buildSlots.WaitAsync(linked.Token).ConfigureAwait(false);
             try
             {
@@ -237,12 +274,15 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         }
         finally
         {
-            Exit();
             Interlocked.Decrement(ref warmRequests);
+            if (entered) Exit();
         }
     }
 
-    /// <summary>Removes idle entries that were built from a generation older than the current branch head.</summary>
+    /// <summary>
+    /// Removes idle entries that were built from a generation older than the current branch head. Unlike a warm request,
+    /// which rolls an entry forward when the delta is small enough, this is a hard drop: every stale directory is deleted.
+    /// </summary>
     public int EvictStale()
     {
         ThrowIfDisposed();
@@ -264,6 +304,8 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Returns a workspace for <paramref name="destination"/>, preferring a warm entry and falling back to a direct fork.
+    /// When only entries from an older head are idle they are rolled forward inside a build slot that is free right now, so
+    /// a publish followed by a rent still reuses the pool without waiting for a fork.
     /// </summary>
     /// <param name="destination">Absolute, non-existing directory whose parent exists and is not a link.</param>
     /// <param name="cancellationToken">Checked before, during and after a warm adoption and passed to the fork.</param>
@@ -281,25 +323,41 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         var target = NormalizeDirectoryPath(destination, nameof(destination));
         ValidateRentDestination(target);
 
+        bool staleIdle = false;
         if (preferWarm && options.Enabled && poolRoot is not null)
         {
             Enter();
             try
             {
-                var stale = new List<WarmEntry>();
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
                 var head = store.Head(branch);
-                var entry = TakeReady(head, stale);
-                DeleteEntries(stale);
+                var entry = TakeReady(head, out staleIdle);
+                if (entry is null && staleIdle && TryEnterBuildSlot())
+                {
+                    // Only older entries are idle: roll them forward inside this build slot and look again, so a publish
+                    // followed by a rent still reuses the pool instead of waiting for the next warm request.
+                    try
+                    {
+                        int advancedNow = 0, evictedNow = 0;
+                        Reconcile(store.Head(branch), linked.Token, ref advancedNow, ref evictedNow, one: true);
+                        entry = TakeReady(store.Head(branch), out staleIdle);
+                    }
+                    finally
+                    {
+                        ReleaseBuildSlot();
+                    }
+                }
                 if (entry is { } candidate)
                 {
-                    var lease = Adopt(candidate, target, cancellationToken);
+                    var lease = Adopt(candidate, target, linked.Token);
                     if (lease is not null)
                     {
                         Interlocked.Increment(ref adopted);
-                        ScheduleRefill();
+                        ScheduleRefill(staleIdle);
                         return ValueTask.FromResult(lease);
                     }
                 }
+                linked.Token.ThrowIfCancellationRequested();
             }
             finally
             {
@@ -309,7 +367,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
 
         var workspace = store.Fork(branch, target, cancellationToken);
         Interlocked.Increment(ref coldRents);
-        if (preferWarm && options.Enabled) ScheduleRefill();
+        if (preferWarm && options.Enabled) ScheduleRefill(staleIdle);
         return ValueTask.FromResult(new WarmLease(workspace, target, fromWarmPool: false));
     }
 
@@ -351,26 +409,27 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         if (poolRoot is null)
             return new WarmPoolReport(0, 0, ReadyCount, Skipped: true, "disabled");
 
-        var stale = new List<WarmEntry>();
-        var head = store.Head(branch);
-        lock (gate) KeepOnly(head, stale);
-        DeleteEntries(stale);
-
         int builtNow = 0;
-        int evictedNow = stale.Count;
+        int advancedNow = 0;
+        int evictedNow = 0;
+        var head = store.Head(branch);
+        // Idle entries from older generations follow the head when the delta is small, and are replaced otherwise.
+        Reconcile(head, cancellationToken, ref advancedNow, ref evictedNow);
+
         while (builtNow < count)
         {
             cancellationToken.ThrowIfCancellationRequested();
             lock (gate)
             {
-                if (ready.Count >= options.Capacity) break;
+                if (ready.Count + advancing >= options.Capacity) break;
             }
 
             var path = Path.Combine(poolRoot, "entry-" + Guid.NewGuid().ToString("N"));
+            DirectoryIndex index;
             try
             {
                 // A pool entry has no resume record or permanent lease file. Adoption binds it under its final path.
-                store.PrepareFork(head, path, cancellationToken);
+                index = store.PrepareFork(head, path, cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -394,19 +453,15 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
             {
                 if (DeleteOwned(path)) evictedNow++;
 
-                // The baseline advanced while this entry was being built. Drop every older entry and stop refilling.
-                var staleNow = new List<WarmEntry>();
-                lock (gate) KeepOnly(latest, staleNow);
-                DeleteEntries(staleNow);
-                evictedNow += staleNow.Count;
+                // Keep idle entries eligible for forward application on the next maintenance pass.
                 break;
             }
 
             bool keep;
             lock (gate)
             {
-                keep = disposed == 0 && ready.Count < options.Capacity;
-                if (keep) ready.Enqueue(new WarmEntry(path, head));
+                keep = disposed == 0 && ready.Count + advancing < options.Capacity;
+                if (keep) ready.Enqueue(new WarmEntry(path, head, index));
             }
             if (!keep)
             {
@@ -426,7 +481,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         DeleteEntries(excess);
         evictedNow += excess.Count;
 
-        return new WarmPoolReport(builtNow, evictedNow, ReadyCount, Skipped: false, Reason: null);
+        return new WarmPoolReport(builtNow, evictedNow, ReadyCount, Skipped: false, Reason: null) { Advanced = advancedNow };
     }
 
     private WarmLease? Adopt(WarmEntry entry, string destination, CancellationToken cancellationToken)
@@ -454,7 +509,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
 
         try
         {
-            if (options.RebaseLinksAfterMove)
+            if (options.RebaseLinksAfterMove && entry.Index.InternalLinks != 0)
                 ReFS.RebaseLinksAfterMove(destination, entry.Path, cancellationToken);
             var workspace = store.AdoptPrepared(branch, destination, entry.Baseline, cancellationToken);
             return new WarmLease(workspace, destination, fromWarmPool: true);
@@ -470,9 +525,11 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         }
     }
 
-    private WarmEntry? TakeReady(GenerationId head, List<WarmEntry> stale)
+    /// <summary>Takes the first entry built from <paramref name="head"/>. Older entries stay idle and are reported.</summary>
+    private WarmEntry? TakeReady(GenerationId head, out bool staleIdle)
     {
         WarmEntry? match = null;
+        staleIdle = false;
         lock (gate)
         {
             var count = ready.Count;
@@ -485,7 +542,8 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
                 }
                 else
                 {
-                    stale.Add(entry);
+                    staleIdle = true;
+                    ready.Enqueue(entry);
                 }
             }
         }
@@ -502,18 +560,192 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         }
     }
 
-    private void ScheduleRefill()
+    /// <summary>
+    /// Brings idle entries in line with <paramref name="head"/>. Runs inside one build slot, so rolling entries forward
+    /// never adds fork concurrency. An entry either follows the head in place, or is deleted so the build loop replaces it.
+    /// </summary>
+    private void Reconcile(GenerationId head, CancellationToken cancellationToken, ref int advancedNow, ref int evictedNow, bool one = false)
+    {
+        var idle = new List<WarmEntry>();
+        lock (gate)
+        {
+            KeepOnly(head, idle);
+            if (one && idle.Count > 1)
+            {
+                for (int i = 1; i < idle.Count; i++) ready.Enqueue(idle[i]);
+                idle.RemoveRange(1, idle.Count - 1);
+            }
+            advancing += idle.Count;
+        }
+
+        int index = 0;
+        bool inFlight = false;
+        try
+        {
+            for (; index < idle.Count; index++)
+            {
+                if (cancellationToken.IsCancellationRequested) break;
+                inFlight = true;
+                var result = RollForward(idle[index], cancellationToken);
+                inFlight = false;
+                if (result.Outcome == RollOutcome.Rolled)
+                {
+                    advancedNow++;
+                    Interlocked.Increment(ref advanced);
+                    if (Settle(result.Entry, keep: true)) evictedNow++;
+                }
+                else
+                {
+                    // A cancelled or failed entry cannot be trusted and one that fell too far behind is cheaper to
+                    // rebuild than to patch, so both are dropped and replaced from the current head.
+                    if (result.Outcome != RollOutcome.Discarded) Interlocked.Increment(ref advanceFailed);
+                    if (Settle(idle[index], keep: false)) evictedNow++;
+                }
+                if (result.Outcome == RollOutcome.Cancelled)
+                {
+                    index++;
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+            }
+        }
+        finally
+        {
+            // An unexpected failure leaves a partly updated tree, so that entry is dropped; the rest stay idle.
+            if (inFlight)
+            {
+                Interlocked.Increment(ref advanceFailed);
+                Settle(idle[index], keep: false);
+                index++;
+            }
+            for (; index < idle.Count; index++) Settle(idle[index], keep: true);
+        }
+    }
+
+    /// <summary>
+    /// Applies the generation delta to one idle entry until it matches the head. Returns the outcome instead of throwing
+    /// for expected failures: the caller settles every entry exactly once. A cancelled entry may be partly updated.
+    /// </summary>
+    private RollResult RollForward(WarmEntry entry, CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (cancellationToken.IsCancellationRequested) return new(RollOutcome.Cancelled, entry);
+                var head = store.Head(branch);
+                if (head.Equals(entry.Baseline)) return new(RollOutcome.Rolled, entry);
+
+                // The head keeps moving: rebuild from wherever the branch ends up instead of chasing an unbounded chain.
+                if (attempt == MaxRollForwardAttempts) return new(RollOutcome.Discarded, entry);
+
+                // The store lock keeps collection from dropping generation payloads while the delta is applied.
+                using (var access = store.Enter(cancellationToken))
+                {
+                    // A concurrent publish and GC may have retired the earlier observation before Enter succeeded.
+                    head = store.Head(branch);
+                    if (head == entry.Baseline) return new(RollOutcome.Rolled, entry);
+                    var next = store.ReadRevision(head);
+                    var index = entry.Index;
+                    var before = new DirectoryIndex();
+                    var after = new DirectoryIndex();
+                    // Fold successive storage deltas into one edit per path. A compacted or divergent tip needs a full diff.
+                    // Only changed paths need live verification. Strip identities from the origin tree on those paths.
+                    void Compare(Item? old, Item? current)
+                    {
+                        if (old?.Same(current) == true) return;
+                        if (old != null) before.Set(old.Path, old with { Entry = old.Entry with { FileId = null } });
+                        if (current != null) after.Set(current.Path, current);
+                    }
+                    var changes = new Dictionary<string, Item?>(ReFS.PathComparer);
+                    var cursor = next;
+                    while (cursor.StorageParent is { } parent)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        // Newest wins, including a recreation after a removal.
+                        foreach (var item in cursor.Updates) changes.TryAdd(item.Path, item);
+                        foreach (var removed in cursor.Removed) changes.TryAdd(removed, null);
+                        if (parent == entry.Baseline) break;
+                        var prior = store.ReadRevision(parent);
+                        if (prior.Depth + 1 != cursor.Depth) throw new InvalidDataException("Broken generation chain.");
+                        cursor = prior;
+                    }
+                    if (cursor.StorageParent == entry.Baseline)
+                    {
+                        foreach (var (path, item) in changes) Compare(index.Items.GetValueOrDefault(path), item);
+                    }
+                    else
+                    {
+                        var target = store.LoadAvailable(head);
+                        foreach (var old in index.Items.Values) Compare(old, target.Items.GetValueOrDefault(old.Path));
+                        foreach (var item in target.Items.Values) if (!index.Items.ContainsKey(item.Path)) Compare(null, item);
+                    }
+                    int changed = before.Items.Keys.Union(after.Items.Keys, ReFS.PathComparer).Count();
+                    int total = Math.Max(1, index.Items.Count - before.Items.Count + after.Items.Count);
+                    if (changed > total * options.AdvanceRatio) return new(RollOutcome.Discarded, entry);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    store.Apply(entry.Path, before, after, cancellationToken, privateCopy: true);
+                    foreach (var path in before.Items.Keys) index.Set(path, null);
+                    foreach (var item in after.Items.Values) index.Set(item.Path, item);
+                }
+                entry = entry with { Baseline = head };
+            }
+            catch (OperationCanceledException)
+            {
+                return new(RollOutcome.Cancelled, entry);
+            }
+            catch (Exception ex) when (IsAdvanceFailure(ex))
+            {
+                // Missing, corrupt or rewritten trees are not worth repairing: the entry is dropped and rebuilt.
+                return new(RollOutcome.Failed, entry);
+            }
+        }
+    }
+
+    /// <summary>Completes one in-flight roll forward. Returns true when the directory was deleted for room.</summary>
+    private bool Settle(WarmEntry entry, bool keep)
+    {
+        bool queue;
+        lock (gate)
+        {
+            advancing--;
+            queue = keep && disposed == 0 && ready.Count + advancing < options.Capacity;
+            if (queue) ready.Enqueue(entry);
+        }
+        if (queue) return false;
+        DeleteEntry(entry);
+        return true;
+    }
+
+    /// <summary>Deletes one private entry directory and counts it as evicted.</summary>
+    private void DeleteEntry(WarmEntry entry)
+    {
+        if (DeleteOwned(entry.Path)) Interlocked.Increment(ref evicted);
+    }
+
+    private static bool IsAdvanceFailure(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException or ArgumentException ||
+        ex is AggregateException aggregate && aggregate.Flatten().InnerExceptions.All(IsAdvanceFailure);
+
+    private enum RollOutcome { Rolled, Discarded, Failed, Cancelled }
+
+    private readonly record struct RollResult(RollOutcome Outcome, WarmEntry Entry);
+
+    /// <summary>
+    /// Schedules one bounded maintenance pass. Older idle entries force a pass even when every slot is occupied, because
+    /// the pass rolls them forward instead of building more entries.
+    /// </summary>
+    private void ScheduleRefill(bool staleIdle)
     {
         if (!options.Enabled || options.Capacity == 0 || Volatile.Read(ref disposed) != 0) return;
-        if (ReadyCount >= options.Capacity) return;
+        if (MissingSlots() <= 0 && !staleIdle) return;
         if (Interlocked.CompareExchange(ref refilling, 1, 0) != 0) return;
         _ = Task.Run(async () =>
         {
             try
             {
-                var missing = options.Capacity - ReadyCount;
-                if (missing > 0)
-                    await WarmAsync(missing, lifetime.Token).ConfigureAwait(false);
+                int missing = MissingSlots();
+                if (missing > 0 || staleIdle)
+                    await WarmAsync(Math.Max(missing, 1), lifetime.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
             catch (ObjectDisposedException) { }
@@ -526,6 +758,26 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
                 Volatile.Write(ref refilling, 0);
             }
         });
+    }
+
+    /// <summary>Idle slots that no ready entry and no in-flight roll forward occupies.</summary>
+    private int MissingSlots()
+    {
+        lock (gate) return options.Capacity - ready.Count - advancing;
+    }
+
+    /// <summary>Takes a build slot without waiting, so a rent never queues behind a fork.</summary>
+    private bool TryEnterBuildSlot()
+    {
+        try { return buildSlots.Wait(0); }
+        catch (ObjectDisposedException) { return false; }
+    }
+
+    /// <summary>Releases a slot taken by <see cref="TryEnterBuildSlot"/>; a concurrent dispose may already own it.</summary>
+    private void ReleaseBuildSlot()
+    {
+        try { buildSlots.Release(); }
+        catch (ObjectDisposedException) { }
     }
 
     private void Enter()
@@ -650,7 +902,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
             !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
     }
 
-    private readonly record struct WarmEntry(string Path, GenerationId Baseline);
+    private readonly record struct WarmEntry(string Path, GenerationId Baseline, DirectoryIndex Index);
 }
 
 /// <summary>

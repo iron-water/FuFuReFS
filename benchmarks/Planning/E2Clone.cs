@@ -213,7 +213,7 @@ internal static class E2Clone
             Console.Error.WriteLine("E2 fit: not enough successful baseline clones for a least-squares fit.");
         }
 
-        root.Completed = true;
+        root.Completed = failed == 0;
         return failed == 0 ? 0 : 1;
 
         string RunChecked(string command, string workingDirectory, string log, TimeSpan limit)

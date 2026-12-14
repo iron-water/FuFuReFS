@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IsPackable>false</IsPackable>
+    <!--
+      Default to this worktree's src directory. Override to compare another checkout,
+      for example the e31ecff baseline:
+        dotnet build FollowUp.csproj -c Release -p:FuFuReFSSourceRoot=C:\checkouts\FuFuReFS-e31ecff\src
+      The value must be the src directory that contains FuFuReFS.Store.
+    -->
+    <FuFuReFSSourceRoot Condition="'$(FuFuReFSSourceRoot)' == ''">$(MSBuildThisFileDirectory)..\..\src</FuFuReFSSourceRoot>
+    <DefineConstants Condition="Exists('$(FuFuReFSSourceRoot)/FuFuReFS.Store/StreamingMerge.cs')">$(DefineConstants);STREAM_MERGE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(FuFuReFSSourceRoot)\FuFuReFS.Store\FuFuReFS.Store.csproj" />
+  </ItemGroup>
+</Project>

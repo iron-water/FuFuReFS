@@ -21,11 +21,18 @@ public sealed record StoreOptions
     public int CompactEvery { get; init; } = 32;
     public int RotateAfter { get; init; } = 8000;
     public bool UseJournalNames { get; init; }
+    /// <summary>Opt in to trusting identity, size and mtime without journal continuity. Can miss same-metadata edits.</summary>
+    public bool TrustMetadataOnRescan { get; init; }
     public int MaxFiles { get; init; } = int.MaxValue;
     public long MaxLogicalBytes { get; init; } = long.MaxValue;
 }
 
-public sealed record Checkpoint(GenerationId Id, int ChangedPaths, bool Incremental, int JournalRecords, string? FallbackReason);
+public sealed record Checkpoint(GenerationId Id, int ChangedPaths, bool Incremental, int JournalRecords, string? FallbackReason)
+{
+    public int HashedFiles { get; init; }
+    public int ReusedHashes { get; init; }
+    public int ScannedDirectories { get; init; }
+}
 public sealed record WorkspaceChanges(GenerationId From, IReadOnlyList<TreeChange> Changes, bool Incremental,
     int JournalRecords, bool Overflow, string? FallbackReason);
 public sealed record PublishResult(bool Published, GenerationId Head, MergePlan? Plan = null)
@@ -36,14 +43,20 @@ public sealed record RefreshReport(GenerationId Previous, GenerationId Current, 
 internal sealed record Item(TreeEntry Entry, GenerationId? Owner, FileAttributes Attributes, EntryPolicy Policy)
 {
     internal string Path => Entry.RelativePath;
+    // A namespace move can reuse the immutable bytes under their original owner-relative name.
+    public string? OwnerPath { get; init; }
+    internal string SourcePath => OwnerPath ?? Path;
     internal bool Same(Item? other) => other != null && (Entry with { FileId = null }) == (other.Entry with { FileId = null }) &&
         Policy == other.Policy && ComparableAttributes(Attributes) == ComparableAttributes(other.Attributes);
     private static FileAttributes ComparableAttributes(FileAttributes attributes) => attributes &
         (FileAttributes.Hidden | FileAttributes.ReadOnly | FileAttributes.System | FileAttributes.Archive);
 }
-internal sealed record Revision(GenerationId Id, GenerationId? Parent, int Depth, UsnCursor? Cursor, Guid? RootId,
-    string PolicyVersion, Item[] Updates, string[] Removed);
-internal sealed record Binding(string Root, bool Owned, GenerationId Base, GenerationId Current, Guid? Identity);
+internal sealed record Revision(GenerationId Id, GenerationId? StorageParent, int Depth, UsnCursor? Cursor, Guid? RootId,
+    string PolicyVersion, Item[] Updates, string[] Removed, GenerationId[] LogicalParents, DateTime CreatedUtc,
+    bool HistoryTruncated = false);
+public sealed record RevisionInfo(GenerationId Id, GenerationId? StorageParent, int Depth,
+    IReadOnlyList<GenerationId> LogicalParents, DateTime CreatedUtc, bool HistoryTruncated, bool DataReclaimed);
+internal sealed record Binding(string Root, bool Owned, GenerationId Base, GenerationId Current, Guid? Identity, bool Incomplete = false);
 internal sealed record Pointer(string Name, GenerationId Id);
 
 public sealed partial class SnapshotStore
@@ -81,21 +94,25 @@ public sealed partial class SnapshotStore
         Root = ReFS.PrivateDirectory(Canonical(root));
         string marker = Path.Combine(Root, "format");
         using var init = AtomicFiles.Lock(Path.Combine(Root, ".open.lock"), default);
-        string format = "FuFuReFS.Store/1/" + (OperatingSystem.IsWindows() ? "Windows" : "Unix");
+        string platform = OperatingSystem.IsWindows() ? "Windows" : "Unix";
+        string format = "FuFuReFS.Store/2/" + platform;
         if (!File.Exists(marker))
         {
             if (Directory.EnumerateFileSystemEntries(Root).Any(p => Path.GetFileName(p) != ".open.lock"))
                 throw new IOException("SnapshotStore requires a private empty directory.");
             Write(marker, format, false);
         }
-        if (Read<string>(marker) != format) throw new InvalidDataException("Incompatible snapshot store format.");
+        string found = Read<string>(marker);
+        if (found != format && found != "FuFuReFS.Store/1/" + platform && found != format + "/migrating")
+            throw new InvalidDataException("Incompatible snapshot store format.");
         foreach (string area in new[] {"generations", "heads", "workspaces", "pins", "locks"})
             ReFS.PrivateDirectory(Path.Combine(Root, area));
         if (!File.Exists(PathIn("locks", "gc"))) Write(PathIn("locks", "gc"), 1, false);
+        if (found != format) Upgrade(marker, format);
     }
     public static SnapshotStore Open(string root, StoreOptions? options = null) => new(root, options ?? new());
 
-    // Cross-process reader lock. Checkpoints on different workspaces can overlap. Only collection is exclusive.
+    // Checkpoints can overlap. Collection, backup planning and format upgrades require exclusive access.
     internal FileStream Enter(CancellationToken ct = default, bool exclusive = false)
     {
         string gate = PathIn("locks", "gc");
@@ -137,8 +154,11 @@ public sealed partial class SnapshotStore
     {
         using var access = Enter();
         using var guard = LockBranch(branch, default);
-        _ = Load(from);
+        var revision = ReadAvailable(from);
+        var index = Load(revision);
         Write(HeadPath(branch), new Pointer(branch, from), false);
+        // A subsequent deferred fork can take this already verified immutable index.
+        ReleaseIndex(revision, index);
     }
     public bool DeleteBranch(string branch, GenerationId expected)
     {

@@ -28,16 +28,16 @@ internal static class Rotation
     private static readonly SemaphoreSlim WorkerGate = new(Math.Clamp(Environment.ProcessorCount, 1, 4));
 
     /// <summary>
-    /// Reserves one clone use for every requested generation file and returns the absolute source from
-    /// which each relative path should be cloned. Sources are either <c>files/&lt;path&gt;</c> or a
+    /// Reserves one clone use per destination and records its absolute source. Multiple destinations
+    /// can share an owner path after a move. Sources are either <c>files/&lt;path&gt;</c> or a
     /// verified replica in <c>rotation/</c>. The reservation is persisted before the caller clones, so a
     /// crash can overcount (rotating early) but never hand out a source that was not fully written.
     /// </summary>
-    internal static IReadOnlyDictionary<string, string> Reserve(string generationDirectory,
-        IReadOnlyList<string> relativePaths, int threshold, CancellationToken ct)
+    internal static void Reserve(string generationDirectory, IEnumerable<Item> items,
+        Dictionary<string, string> sources, int threshold, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(generationDirectory);
-        ArgumentNullException.ThrowIfNull(relativePaths);
+        ArgumentNullException.ThrowIfNull(items);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(threshold);
         ct.ThrowIfCancellationRequested();
 
@@ -47,29 +47,27 @@ internal static class Rotation
         string files = Path.Combine(root, "files");
         if (!Directory.Exists(files)) throw new DirectoryNotFoundException("Generation directory has no files area: " + root);
 
-        var result = new Dictionary<string, string>(ReFS.PathComparer);
-        if (relativePaths.Count == 0) return result;
-
-        // Collapse different spellings of the same file into one reservation while keeping caller keys.
+        // Validate each physical source once, but charge every destination against its clone limit.
         var works = new List<Work>();
         var seen = new Dictionary<string, Work>(ReFS.PathComparer);
-        foreach (string input in relativePaths)
+        foreach (var item in items)
         {
+            string input = item.SourcePath;
             ArgumentException.ThrowIfNullOrWhiteSpace(input);
-            if (Path.IsPathRooted(input)) throw new ArgumentException("Expected a generation-relative path: " + input, nameof(relativePaths));
+            if (Path.IsPathRooted(input)) throw new ArgumentException("Expected a generation-relative path: " + input, nameof(items));
             if (input.EndsWith(Path.DirectorySeparatorChar) || input.EndsWith(Path.AltDirectorySeparatorChar))
-                throw new ArgumentException("Expected a file path, not a directory: " + input, nameof(relativePaths));
+                throw new ArgumentException("Expected a file path, not a directory: " + input, nameof(items));
             string path = Path.GetFullPath(Path.Combine(files, input));
-            if (!ReFS.Within(path, files)) throw new ArgumentException("Path escapes the generation files area: " + input, nameof(relativePaths));
+            if (!ReFS.Within(path, files)) throw new ArgumentException("Path escapes the generation files area: " + input, nameof(items));
             string key = Path.GetRelativePath(files, path);
-            if (key == ".") throw new ArgumentException("Expected a file path: " + input, nameof(relativePaths));
+            if (key == ".") throw new ArgumentException("Expected a file path: " + input, nameof(items));
             if (!seen.TryGetValue(key, out Work? work))
             {
                 work = new Work(key, path);
                 seen.Add(key, work);
                 works.Add(work);
             }
-            work.Inputs.Add(input);
+            work.Destinations.Add(item.Path);
         }
 
         string rotation = Path.Combine(root, "rotation");
@@ -99,9 +97,12 @@ internal static class Rotation
                     else if (!SameSource(entry, id.Length, id.Timestamp, id.Id))
                         throw new InvalidDataException("The generation file changed after rotation state was created: " + work.Key);
 
-                    (entry, work.Source) = Serve(entry, work, rotation, threshold, created, ct);
+                    foreach (string destination in work.Destinations)
+                    {
+                        (entry, string source) = Serve(entry, work, rotation, threshold, created, ct);
+                        sources.Add(destination, source);
+                    }
                     state.Files[work.Key] = entry;
-                    foreach (string input in work.Inputs) result[input] = work.Source;
                 }
 
                 ct.ThrowIfCancellationRequested();
@@ -120,7 +121,6 @@ internal static class Rotation
 
         foreach ((Work work, RotationEntry entry) in schedule)
             Start(root, rotation, statePath, work, entry, token, threshold);
-        return result;
     }
 
     private static (RotationEntry Entry, string Source) Serve(RotationEntry entry, Work work, string rotation,
@@ -335,8 +335,7 @@ internal static class Rotation
     {
         internal string Key { get; } = key;
         internal string Path { get; } = path;
-        internal List<string> Inputs { get; } = [];
-        internal string Source { get; set; } = "";
+        internal List<string> Destinations { get; } = [];
     }
 }
 

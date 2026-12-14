@@ -1,0 +1,7 @@
+source,operation,ms,changed,incremental,journalRecords,hashed,reused,scannedDirs,fallback,verify
+legacy,mkdir,93.218,1,False,0,,,,"Directory, reparse or hard-link topology changed.",ok
+legacy,modify,6.736,1,True,21,,,,-,ok
+legacy,rename,163.318,202,False,0,,,,"Directory, reparse or hard-link topology changed.",ok
+current,mkdir,11.672,1,True,23,0,0,2,-,ok
+current,modify,7.895,1,True,24,1,0,0,-,ok
+current,rename,6.902,202,True,34,0,100,2,-,ok

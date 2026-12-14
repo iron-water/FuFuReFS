@@ -4,9 +4,11 @@ Create independent, writable copies of files or directory trees. On the same Win
 
 适合需要从一份基线创建多个可写副本的构建工具、测试运行器和本地工作区管理器。它是一个 **.NET 8+** 库，不依赖 Git、外部运行时或第三方 NuGet 包，也不会创建、格式化或挂载卷。
 
-[分代工作区使用指南](docs/FuFuReFS-分代工作区.md) · [规划进度与验证范围](docs/FuFuReFS-分代交付.md) · [早期 Windows / WSL2 实测](docs/FuFuReFS-开发现状.md) · [历史性能数据](benchmarks/Final/summary.csv)
+[分代工作区使用指南](docs/FuFuReFS-分代工作区.md) · [后续提案验收](docs/FuFuReFS-后续提案验收.md) · [LayerFS 2.0 上游基准对照](docs/FuFuReFS-LayerFS-上游基准对照.md) · [分代交付记录](docs/FuFuReFS-分代交付.md) · [早期 Windows / WSL2 实测](docs/FuFuReFS-开发现状.md) · [历史性能数据](benchmarks/Final/summary.csv)
 
-`FuFuReFS.Store` 是可选的高层程序集，提供独立工作区、增量检查点、按代恢复、分支发布、三方差异和回收。仅需文件克隆或同步时，继续只引用 `FuFuReFS`。两个项目均以 .NET 8 为目标。
+`FuFuReFS.Store` 是可选的高层程序集，提供独立工作区、增量检查点、按代恢复、分支发布、三方合并和回收。仅需文件克隆或同步时，继续只引用 `FuFuReFS`。两个项目均以 .NET 8 为目标。
+
+**升级提示**　本开发版首次打开同平台的 v1 分代库时会原地升级为 v2。先停用旧进程并保留完整副本，旧版无法再打开升级后的库。`MergeRules.ContentMerger` 改用流式回调。GC 默认保留每个受保护根最近 32 层的可还原内容，仍保留可达历史清单。`Fork` 继续返回完整目录，需要提前读取少量文件时可选 `ForkDeferred`。
 
 ## Use it
 

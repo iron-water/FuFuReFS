@@ -1,0 +1,11 @@
+project,stage,ms,exitCode,hitPattern,metadataMismatches
+net,original-cold,4633.020,0,false,0
+net,original-warm-1,2150.190,0,true,0
+net,cloned-path,4898.970,0,false,0
+net,staged-cold,4708.961,0,false,0
+net,staged-moved,4824.267,0,false,0
+rust,original-cold,2210.224,0,false,0
+rust,original-warm-1,194.864,0,true,0
+rust,cloned-path,207.064,0,true,0
+rust,staged-cold,1100.708,0,false,0
+rust,staged-moved,209.943,0,true,0

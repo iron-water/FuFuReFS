@@ -35,7 +35,7 @@ internal static class Program
         {
             return args[0].ToLowerInvariant() switch
             {
-                "e1-usn" => E1Usn.Run(new Args(args.Skip(1), "keep")),
+                "e1-usn" => E1Usn.Run(new Args(args.Skip(1), "keep", "wait")),
                 "e2-clone" => E2Clone.Run(new Args(args.Skip(1), "keep", "matrix", "git", "robocopy")),
                 "e3-buildcache" => E3BuildCache.Run(new Args(args.Skip(1), "keep")),
                 "e4-refs" => E4ReferenceLimit.Run(new Args(args.Skip(1), "keep", "continue-after-fallback")),
@@ -313,9 +313,9 @@ internal static class Commands
         };
         if (windows)
         {
-            start.ArgumentList.Add("/d");
-            start.ArgumentList.Add("/c");
-            start.ArgumentList.Add(command);
+            // cmd /s removes precisely the outside quotes. ArgumentList would pass literal backslashes
+            // before the inner quotes and corrupt the operands of git and robocopy.
+            start.Arguments = "/d /s /c \"" + command + "\"";
         }
         else
         {

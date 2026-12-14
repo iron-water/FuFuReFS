@@ -174,6 +174,7 @@ public static class StoreCases
         string source = Path.Combine(caseDir, "source");
         Directory.CreateDirectory(Path.Combine(source, "nested"));
         File.WriteAllText(Path.Combine(source, "target.txt"), "payload");
+        File.WriteAllText(Path.Combine(source, "nested", "leaf"), "nested payload");
         bool hasFileLink = TryCreateFileLink(Path.Combine(source, "link-file"), "target.txt");
         bool hasDirectoryLink = TryCreateDirectoryLink(Path.Combine(source, "link-dir"), Path.Combine(source, "nested"));
         if (!hasFileLink && !hasDirectoryLink)
@@ -192,6 +193,13 @@ public static class StoreCases
             Check(manifest.GetEntry("link-dir") is { Kind: EntryKind.DirectoryLink or EntryKind.Junction, LinkTarget: { Length: > 0 } },
                 "directory link is recorded without following its target");
 
+        string hot = hasDirectoryLink ? Path.Combine("link-dir", "leaf") : "link-file";
+        using (var early = store.ForkDeferred(seed, Path.Combine(caseDir, "early"), new() { InitialPaths = [hot] }))
+        {
+            Check(early.PendingFiles == 0 && File.ReadAllText(Path.Combine(early.Root, hot)) ==
+                (hasDirectoryLink ? "nested payload" : "payload"), "initial paths crossing a link also have their target bytes");
+            early.Destroy();
+        }
         string work = Path.Combine(caseDir, "work");
         using var ws = store.Fork("main", work);
         if (hasFileLink)
@@ -300,7 +308,9 @@ public static class StoreCases
             var secondCheckpoint = second.Checkpoint();
             var secondPublish = store.Publish(second, "main", publish.Head);
             Check(secondPublish.Published && secondPublish.Head == secondCheckpoint.Id, "second filtered publish advances the branch");
-            _ = ws.RefreshFrom(secondPublish.Head);
+            var refreshed = ws.RefreshFrom(secondPublish.Head);
+            Check(store.GetRevision(refreshed.Current).LogicalParents.SequenceEqual([refreshed.Previous, secondPublish.Head]) &&
+                store.FindMergeBase(refreshed.Current, secondPublish.Head) == secondPublish.Head, "clean refresh joins remote history");
         }
         Check(File.ReadAllText(Path.Combine(work, "tracked.txt")) == "tracked-3", "refresh updates tracked content");
         Check(File.Exists(scratch) && File.ReadAllText(scratch) == "local", "refresh does not delete Exclude files");

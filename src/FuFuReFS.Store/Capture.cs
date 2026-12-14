@@ -18,132 +18,178 @@ public sealed partial class SnapshotStore
         return result;
     }
 
-    private static HashSet<string> ChangedDirectories(string root, Guid rootId, DirectoryIndex index, ChangeJournal journal,
-        UsnCursor since, HashSet<string> rescan, HashSet<string> dirtyFiles, out int records, CancellationToken ct)
-    {
-        var parents = new HashSet<string>(ReFS.PathComparer);
-        records = journal.Read(since, (c, _) =>
-        {
-            string? parent = c.ParentId == rootId ? "" : index.Names.GetValueOrDefault(c.ParentId);
-            string? name = index.Names.GetValueOrDefault(c.FileId);
-            if (name == null && parent == null && c.FileId != rootId) return;
-            if ((c.Reason & (0x10000 | 0x100000)) != 0 ||
-                (c.Reason & ChangeJournal.NamespaceChange) != 0 && (c.Attributes.HasFlag(FileAttributes.Directory) ||
-                 c.FileId == rootId || name != null && index.Items[name].Entry.Kind == EntryKind.Directory))
-                throw new InvalidDataException("Directory, reparse or hard-link topology changed.");
-            bool structural = (c.Reason & ChangeJournal.NamespaceChange) != 0;
-            if (parent != null)
-            {
-                parents.Add(parent);
-                if (structural || name == null || !ReFS.PathComparer.Equals(parent, Path.GetDirectoryName(name))) rescan.Add(parent);
-            }
-            if (name != null)
-            {
-                var previous = Path.GetDirectoryName(name)!;
-                parents.Add(previous);
-                if (structural || parent == null) rescan.Add(previous);
-                else dirtyFiles.Add(name);
-            }
-        }, ct);
-        foreach (var p in parents)
-        {
-            string path = Path.Combine(root, p);
-            ReFS.NoLinks(path);
-            if (Identity(path) != (p.Length == 0 ? rootId : index.Items[p].Entry.FileId))
-                throw new InvalidDataException("Directory identity changed.");
-        }
-        return parents;
-    }
-
-    private Item Describe(string root, string name, DirectoryIdentities.Entry info, EntryPolicy policy, CancellationToken ct)
-    {
-        var path = Path.Combine(root, name);
-        var entry = info.Link ? ReFS.CaptureLink(root, name, info.Attributes.HasFlag(FileAttributes.Directory), info.Id) :
-            info.Directory ? new TreeEntry(name, EntryKind.Directory, FileId: info.Id) :
-            new TreeEntry(name, EntryKind.File, info.Length, info.UtcTicks, info.Id, ReFS.HashFile(path, ct),
-                Mode: OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(path));
-        return new(entry with { SnapshotOnly = policy == EntryPolicy.SnapshotOnly }, null, info.Attributes, policy);
-    }
-
-    // Sampling before enumeration means records created while saving are replayed, never skipped.
-    // The caller must quiesce writers at checkpoint boundaries, including externally linked writers.
     private sealed record Delta(GenerationId Id, Guid? RootId, UsnCursor? Cursor, List<Item> Updates,
-        HashSet<string> Removed, bool Incremental, int Records, bool Overflow, string? Reason);
+        HashSet<string> Removed, bool Incremental, int Records, bool Overflow, string? Reason,
+        int HashedFiles, int ReusedHashes, int ScannedDirectories);
+
+    // Find the stable enumeration frontier before walking any path. A moved directory and all its old
+    // descendants are handled by their nearest stable parent, even if a child also has a data record.
+    private sealed class Frontier
+    {
+        internal readonly HashSet<string> Rescan = new(ReFS.PathComparer);
+        internal readonly HashSet<string> DirtyFiles = new(ReFS.PathComparer);
+        internal readonly HashSet<Guid> DirtyIds = [];
+        internal readonly HashSet<Guid> Moved = [];
+        private readonly HashSet<string> unstable = new(ReFS.PathComparer);
+
+        private bool BelowMove(string? path)
+        {
+            for (; !string.IsNullOrEmpty(path); path = Path.GetDirectoryName(path))
+                if (unstable.Contains(path)) return true;
+            return false;
+        }
+
+        internal int Read(string root, Guid rootId, DirectoryIndex index, ChangeJournal journal, UsnCursor since, CancellationToken ct)
+        {
+            int records = journal.Read(since, (c, _) =>
+            {
+                string? parent = c.ParentId == rootId ? "" : index.Names.GetValueOrDefault(c.ParentId);
+                string? prior = index.Names.GetValueOrDefault(c.FileId);
+                if (prior == null && parent == null && c.FileId != rootId) return;
+                bool structural = (c.Reason & ChangeJournal.NamespaceChange) != 0;
+                if ((c.Reason & (0x10000 | 0x100000)) != 0 || (structural && c.FileId == rootId))
+                    throw new InvalidDataException("Root, reparse or hard-link topology changed.");
+                if (c.FileId == rootId) return;
+                bool directory = c.Attributes.HasFlag(FileAttributes.Directory) || prior != null && index.Items[prior].Entry.Kind == EntryKind.Directory;
+                if (directory && structural)
+                {
+                    Moved.Add(c.FileId);
+                    if (prior != null) unstable.Add(prior);
+                }
+                if (!directory) DirtyIds.Add(c.FileId);
+                var previous = prior == null ? null : Path.GetDirectoryName(prior);
+                if (structural || directory || prior == null || !ReFS.PathComparer.Equals(parent, previous))
+                {
+                    if (parent != null) Rescan.Add(parent);
+                    if (previous != null) Rescan.Add(previous);
+                }
+                else DirtyFiles.Add(prior);
+            }, ct);
+            Rescan.RemoveWhere(BelowMove);
+            DirtyFiles.RemoveWhere(p => BelowMove(p) || Rescan.Contains(Path.GetDirectoryName(p)!));
+            var check = new HashSet<string>(Rescan, ReFS.PathComparer);
+            foreach (var file in DirtyFiles) check.Add(Path.GetDirectoryName(file)!);
+            foreach (var p in check)
+            {
+                var path = Path.Combine(root, p);
+                ReFS.NoLinks(path);
+                if (Identity(path) != (p.Length == 0 ? rootId : index.Items[p].Entry.FileId))
+                    throw new InvalidDataException("Directory identity changed outside the journal frontier.");
+            }
+            return records;
+        }
+    }
 
     private Delta Scan(string root, Revision? previous, DirectoryIndex index, CancellationToken ct, string? forceScan = null)
     {
         ct.ThrowIfCancellationRequested();
         ReFS.NoLinks(root);
         var rootId = Identity(root);
-        bool overflow = false;
-        int records = 0;
-        string? reason = null;
-        HashSet<string>? parents = null;
-        var rescan = new HashSet<string>(ReFS.PathComparer);
-        var dirtyFiles = new HashSet<string>(ReFS.PathComparer);
+        bool overflow = false, incremental = false;
+        int records = 0, hashed = 0, reused = 0, scanned = 0;
+        string? reason = forceScan;
+        var frontier = new Frontier();
         UsnCursor? next = null;
         try
         {
             using var journal = new ChangeJournal(ReFS.Probe(root), Options.UseJournalNames);
             next = journal.Cursor;
-            if (forceScan != null) reason = forceScan;
-            else if (rootId.HasValue && previous?.RootId == rootId && previous?.Cursor is { } since && !index.Ambiguous &&
-                previous.PolicyVersion == Options.PolicyVersion)
-                parents = ChangedDirectories(root, rootId.Value, index, journal, since, rescan, dirtyFiles, out records, ct);
-            else reason = "Initial scan, changed policy/root or ambiguous identity.";
+            if (reason == null && rootId.HasValue && previous?.RootId == rootId && previous?.Cursor is { } since && !index.Ambiguous)
+            {
+                records = frontier.Read(root, rootId.Value, index, journal, since, ct);
+                incremental = true;
+                if (previous.PolicyVersion != Options.PolicyVersion) reason = "Path policy changed.";
+            }
+            else reason ??= "Initial scan, changed root or ambiguous identity.";
         }
         catch (Exception e) when (ReFS.JournalUnavailable(e))
         {
             reason = e.Message;
             overflow = e is JournalGapException;
         }
+        bool trust = incremental || Options.TrustMetadataOnRescan && !index.Ambiguous && rootId.HasValue && previous?.RootId == rootId;
+        incremental &= reason == null;
         var id = GenerationId.New();
         var updates = new List<Item>();
         var missing = new HashSet<string>(ReFS.PathComparer);
-        if (parents == null) missing.UnionWith(index.Items.Keys);
+        var stack = new Stack<(string Path, bool Recursive)>();
+        var removedDirectories = new Stack<string>();
+        if (!incremental) stack.Push(("", true));
         else
         {
-            foreach (var parent in rescan)
-                if (index.Children.TryGetValue(parent, out var prior)) missing.UnionWith(prior);
-            foreach (var path in dirtyFiles)
+            foreach (var directory in frontier.Rescan) stack.Push((directory, false));
+            foreach (var path in frontier.DirtyFiles)
             {
                 var old = index.Items[path];
-                if (old.Entry.Kind == EntryKind.Directory || rescan.Contains(Path.GetDirectoryName(path)!)) continue;
-                string full = Path.Combine(root, path);
+                var full = Path.Combine(root, path);
                 var info = new FileInfo(full);
                 if (old.Entry.Kind != EntryKind.File || !info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
-                    Identity(full) != old.Entry.FileId) return Scan(root, previous, index, ct, "Entry identity or directory topology changed.");
-                var entry = new DirectoryIdentities.Entry(info.Name, info.Attributes, old.Entry.FileId, info.Length, info.LastWriteTimeUtc.Ticks);
-                var item = Describe(root, path, entry, old.Policy, ct);
-                item = item with { Owner = old.Entry.Sha256 == item.Entry.Sha256 ? old.Owner : id };
-                if (item != old) updates.Add(item);
+                    Identity(full) != old.Entry.FileId) return Scan(root, previous, index, ct, "Entry identity changed.");
+                Record(path, new(info.Name, info.Attributes, old.Entry.FileId, info.Length, info.LastWriteTimeUtc.Ticks), old.Policy, old);
             }
         }
-        var stack = new Stack<string>(parents == null ? new HashSet<string> { "" } : rescan);
-        while (stack.TryPop(out string? directory))
+        while (stack.TryPop(out var visit))
         {
-            DirectoryIdentities.Visit(Path.Combine(root, directory), info =>
+            ct.ThrowIfCancellationRequested();
+            var directory = visit.Path;
+            string full = Path.Combine(root, directory);
+            ReFS.NoLinks(full);
+            scanned++;
+            if (index.Children.TryGetValue(directory, out var children)) missing.UnionWith(children);
+            DirectoryIdentities.Visit(full, info =>
             {
                 string relative = Path.Combine(directory, info.Name);
                 var policy = PolicyOf(relative);
                 if (policy == EntryPolicy.Exclude) return;
                 index.Items.TryGetValue(relative, out var old);
-                if (info.Directory && (parents == null || old?.Entry.Kind != EntryKind.Directory)) stack.Push(relative);
                 missing.Remove(relative);
-                var item = Describe(root, relative, info, policy, ct);
-                if (item.Entry.Kind == EntryKind.File)
+                if (info.Directory)
                 {
-                    bool reuse = old != null && old.Entry.Sha256 == item.Entry.Sha256 && old.Path == relative;
-                    item = item with { Owner = reuse ? old!.Owner : id };
+                    if (visit.Recursive || old?.Entry.Kind != EntryKind.Directory || old.Path != relative || old.Entry.FileId != info.Id ||
+                        info.Id is Guid moved && frontier.Moved.Contains(moved)) stack.Push((relative, true));
                 }
-                if (old != item) updates.Add(item);
+                else if (old?.Entry.Kind == EntryKind.Directory) removedDirectories.Push(old.Path);
+                Record(relative, info, policy, old);
             }, ct);
+            if (children != null)
+                foreach (var child in children)
+                    if (missing.Contains(child) && index.Items[child].Entry.Kind == EntryKind.Directory) removedDirectories.Push(child);
         }
-        // Changes to aliases or a directory entry require rebuilding all descendant paths.
-        if (parents != null && (missing.Any(p => index.Items[p].Entry.Kind == EntryKind.Directory) ||
-            updates.Any(i => index.Items.TryGetValue(i.Path, out var before) && before.Entry.Kind == EntryKind.Directory && i.Entry.Kind != EntryKind.Directory)))
-            return Scan(root, previous, index, ct, "Entry identity or directory topology changed.");
-        return new(id, rootId, next, updates, missing, parents != null, records, overflow, reason);
+        while (removedDirectories.TryPop(out var dir))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!index.Children.TryGetValue(dir, out var children)) continue;
+            foreach (var child in children)
+                if (missing.Add(child) && index.Items[child].Entry.Kind == EntryKind.Directory) removedDirectories.Push(child);
+        }
+        return new(id, rootId, next, updates, missing, incremental, records, overflow, reason, hashed, reused, scanned);
+
+        void Record(string path, DirectoryIdentities.Entry info, EntryPolicy policy, Item? old)
+        {
+            var full = Path.Combine(root, path);
+            bool snapshot = policy == EntryPolicy.SnapshotOnly;
+            Item item;
+            if (info.Directory || info.Link)
+            {
+                var entry = info.Link ? ReFS.CaptureLink(root, path, info.Attributes.HasFlag(FileAttributes.Directory), info.Id) :
+                    new TreeEntry(path, EntryKind.Directory, FileId: info.Id);
+                item = new(entry with { SnapshotOnly = snapshot }, null, info.Attributes, policy);
+            }
+            else
+            {
+                Item? prior = old;
+                if (!index.Ambiguous && info.Id is Guid identity && index.Names.TryGetValue(identity, out var source)) prior = index.Items[source];
+                bool reuse = trust && info.Id is Guid file && !frontier.DirtyIds.Contains(file) && prior?.Entry.Kind == EntryKind.File &&
+                    prior.Entry.FileId == file && prior.Entry.Length == info.Length && prior.Entry.LastWriteUtcTicks == info.UtcTicks;
+                string hash = reuse ? prior!.Entry.Sha256! : ReFS.HashFile(full, ct);
+                if (reuse) reused++; else hashed++;
+                if (prior?.Entry.Sha256 != hash) prior = old?.Entry.Sha256 == hash ? old : null;
+                var entry = new TreeEntry(path, EntryKind.File, info.Length, info.UtcTicks, info.Id, hash,
+                    Mode: OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(full)) { SnapshotOnly = snapshot };
+                item = new(entry, prior?.Owner ?? id, info.Attributes, policy) { OwnerPath = prior?.SourcePath == path ? null : prior?.SourcePath };
+            }
+            if (old != item) updates.Add(item);
+        }
     }
 
     internal WorkspaceChanges Inspect(string root, Revision previous, DirectoryIndex index, CancellationToken ct)
@@ -156,11 +202,15 @@ public sealed partial class SnapshotStore
         return new(previous.Id, changes, d.Incremental, d.Records, d.Overflow, d.Reason);
     }
 
-    internal CaptureResult Capture(string root, Revision? previous, DirectoryIndex? cache, CancellationToken ct)
+    internal CaptureResult Capture(string root, Revision? previous, DirectoryIndex? cache, CancellationToken ct,
+        GenerationId? mergedParent = null)
     {
         var index = cache ?? new DirectoryIndex();
-        var (id, rootId, next, updates, missing, incremental, records, _, reason) = Scan(root, previous, index, ct);
+        var scan = Scan(root, previous, index, ct);
+        var (id, rootId, next, updates, missing, incremental, records, _, reason, _, _, _) = scan;
         int changed = missing.Count + updates.Count(i => !i.Same(index.Items.GetValueOrDefault(i.Path)));
+        // A current-only collection can compact the base of an already-open handle in another process.
+        if (previous is { Depth: > 0 } && File.Exists(CutPath(previous.Id))) previous = ReadRevision(previous.Id);
         bool compact = previous == null || previous.Depth + 1 >= Options.CompactEvery;
         foreach (string p in missing) index.Set(p, null);
         foreach (var i in updates) index.Set(i.Path, null);
@@ -170,8 +220,10 @@ public sealed partial class SnapshotStore
         var revision = new Revision(id, compact ? null : previous!.Id, compact ? 0 : previous!.Depth + 1,
             next, rootId, Options.PolicyVersion,
             (compact ? index.Items.Values.AsEnumerable() : updates).OrderBy(i => i.Path, StringComparer.Ordinal).ToArray(),
-            compact ? [] : missing.Order(StringComparer.Ordinal).ToArray());
+            compact ? [] : missing.Order(StringComparer.Ordinal).ToArray(),
+            previous == null ? [] : mergedParent is { } other && other != previous.Id ? [previous.Id, other] : [previous.Id], DateTime.UtcNow);
         Save(revision, (item, dest) => ReFS.CloneFile(Path.Combine(root, item.Path), dest, FileOptions, ct), ct);
-        return new(revision, index, new(id, changed, incremental, records, reason));
+        return new(revision, index, new(id, changed, incremental, records, reason)
+            { HashedFiles = scan.HashedFiles, ReusedHashes = scan.ReusedHashes, ScannedDirectories = scan.ScannedDirectories });
     }
 }
