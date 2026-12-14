@@ -1,6 +1,6 @@
 # 大树、增量同步与工作区基准
 
-[实测结论与功能对标](../../docs/FuFuReFS-scale-vs-LayerFS.md) · [原始 CSV](results/) · [统计脚本](Summarize.ps1)
+[原始 CSV](results/) · [统计脚本](Summarize.ps1)
 
 在项目根运行下列命令。压测在指定父目录下创建独立的 `ff-scale-<GUID>`，不要把仓库、数据盘根或已挂载工作区作为输出树。Windows 父目录必须位于已配置好的 ReFS 卷。Linux 父目录用 WSL 内部的 ext4。整个基准会生成并移除数千万个文件，建议按需要挑选场景，依次执行。脚本不修改卷和 USN 配置。
 

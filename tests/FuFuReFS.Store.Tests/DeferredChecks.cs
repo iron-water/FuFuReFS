@@ -3,7 +3,7 @@ using FuFuReFS.Store;
 
 internal static class DeferredChecks
 {
-    internal static async Task Run(string root)
+    internal static async Task Run(string root, bool native)
     {
         static void Check(bool condition, string name)
         {
@@ -40,7 +40,9 @@ internal static class DeferredChecks
             Check(copying.Wait(TimeSpan.FromSeconds(5)) && ws.PendingFiles > 0 && Directory.Exists(P("fork/sub")), "directory skeleton returns before background fill");
             await ws.EnsureMaterializedAsync("hot");
             Check(File.ReadAllText(P("fork/hot")) == "early", "hot file available before fill");
-            File.WriteAllText(P("fork/hot"), "edited");
+            var stamp = File.GetLastWriteTimeUtc(P("fork/hot"));
+            File.WriteAllText(P("fork/hot"), "later");
+            File.SetLastWriteTimeUtc(P("fork/hot"), stamp);
             priority = ws.EnsureMaterializedAsync(Path.Combine("sub", "f15"));
             beforeShell = ws.GetExecutionRootAsync().AsTask();
             Check(!beforeShell.IsCompleted && !priority.IsCompleted, "pending paths and process root wait for bytes");
@@ -57,7 +59,9 @@ internal static class DeferredChecks
         Check(ws.IsMaterialized && ws.PendingFiles == 0 && Directory.GetFiles(P("fork/sub")).Length == 16,
             "external process sees all files");
         var check = ws.Checkpoint();
-        Check(check.ChangedPaths == 1 && File.ReadAllText(P("fork/hot")) == "edited", "hot edits survive fill");
+        using (var saved = new StreamReader(paused.OpenRead(check.Id, "hot")))
+            Check(check.ChangedPaths == 1 && saved.ReadToEnd() == "later" && File.ReadAllText(P("fork/hot")) == "later",
+                "same-size, same-mtime hot edit survives background fill and checkpoint");
         ws.Dispose();
         Check(!store.DiscardIncompleteFork(P("fork")), "completed forks cannot be discarded as incomplete");
         using (var reopened = store.OpenWorkspace(P("fork"))) reopened.Destroy();
@@ -65,6 +69,7 @@ internal static class DeferredChecks
         {
             var c = direct.Checkpoint();
             Check(c.ChangedPaths == 0 && store.Manifest(c.Id).FileCount == 17, "checkpoint blocks on incomplete files");
+            if (native) Check(c is { Incremental: true, HashedFiles: 0 }, "clean deferred delivery avoids hashing the tree");
             direct.Destroy();
         }
         using (var doomed = store.ForkDeferred(id, P("doomed"), new() { BatchSize = 1 })) doomed.Destroy();

@@ -1,0 +1,10 @@
+{"runtime":"8.0.34","sandbox":"R:\\pages05-3242325bafc344adb516b8094531d66a","filesystem":"ReFS"}
+{"test":"history","StorageParent":null,"LogicalParents":[{"Value":"683a286acba84fd6a9172b71e126fd94"},{"Value":"d7470415f2f743398e59bc8ec573c3f0"}],"gc":{"Removed":3,"ReclaimedBytes":1900,"RemainingBytes":737,"OverBudget":false,"ExpiredSnapshots":0,"TruncatedSnapshots":1},"removed":5,"verified":true}
+{"test":"rename","count":10000,"entries":10101,"checkpoint":{"Id":{"Value":"ab62180c763c48a88a557812c4d1d0f8"},"ChangedPaths":20202,"Incremental":true,"JournalRecords":43726,"FallbackReason":null,"HashedFiles":0,"ReusedHashes":10000,"ScannedDirectories":102},"checkpointMs":268.2024,"reopenMs":505.7877,"initialV2Bytes":574101,"deltaV2Bytes":614230,"WrittenBytes":1429498,"initialHeader":312,"seedPages":102,"Visited":1,"Written":1,"deltaPageBytes":95,"header":396,"shared":101,"renameMs":1.9074,"verified":true}
+{"test":"reopen","mode":"binary","lookup":null,"ms":61.2238,"pages":0,"entries":10101,"bytes":1536859,"verified":true}
+{"test":"reopen","mode":"pages","lookup":null,"ms":43.4403,"pages":102,"entries":10101,"bytes":1429895,"verified":true}
+{"test":"reopen","mode":"mapped","lookup":null,"ms":93.9712,"pages":102,"entries":10101,"bytes":1429895,"verified":true}
+{"test":"reopen","mode":"binary","lookup":"tree2\\d099\\f09999","ms":16.8858,"pages":0,"entries":10101,"bytes":1536859,"verified":true}
+{"test":"reopen","mode":"pages","lookup":"tree2\\d099\\f09999","ms":0.99,"pages":3,"entries":201,"bytes":23699,"verified":true}
+{"test":"reopen","mode":"mapped","lookup":"tree2\\d099\\f09999","ms":1.0776,"pages":3,"entries":201,"bytes":23699,"verified":true}
+{"test":"corruption","rejected":true}

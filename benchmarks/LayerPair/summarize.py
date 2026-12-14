@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 from statistics import median
 
+from derived import write_derived
+
 
 def require(ok, msg):
     if not ok:
@@ -17,14 +19,14 @@ def lines(path):
     return [json.loads(s) for s in path.read_text(encoding='utf-8-sig').splitlines() if s]
 
 
-def write(path, rows):
+def write(path, rows, fields=None):
     with path.open('w', encoding='utf-8', newline='') as out:
-        table = csv.DictWriter(out, list(rows[0]), lineterminator='\n')
+        table = csv.DictWriter(out, fields or list(rows[0]), lineterminator='\n')
         table.writeheader()
         table.writerows(rows)
 
 
-def imports(base):
+def imports(base, receipts):
     result = []
     for name in ('tiny1k', 'block1k', 'tiny10k'):
         a = json.loads((base / 'native' / f'run_{name}.stdout.json').read_bytes())
@@ -35,6 +37,7 @@ def imports(base):
                 and ns['input_sha256'] == b['digest'] and ns['sampled_files'] > 0, f'{name} mismatched input')
         require(a['status'] == 'COMPLETE' and a['public_api_call_count'] == a['root_serial'] == 1, name)
         require(b['verified'] and a['entries'] == b['entries'] + 1 and b['group'] == name, name)
+        receipts.append(b)
         result.append(dict(group=name, files=b['files'], bytes=b['bytes'], input_sha256=b['digest'],
                            layer_bootstrap_ms=a['bootstrap_ns'] / 1e6, layer_init_ms=a['init_ns'] / 1e6,
                            layer_reclaim_ms=a['reclamation_ns'] / 1e6, layer_close_ms=a['close_ns'] / 1e6,
@@ -78,12 +81,108 @@ def check_calls(base):
     require((base / 'cleanup.txt').read_text().strip() == 'COMPLETE', 'Upstream cleanup failed')
 
 
+COMMIT_FIELDS = ('case', 'size', 'cycle', 'stage', 'exec_ms', 'commit_ms', 'checkpoint_ms', 'publish_ms',
+                 'incremental', 'journal_records', 'fallback_reason', 'hashed_files', 'reused_hashes',
+                 'scanned_directories', 'changed_paths')
+PHASE_FIELDS = ('case', 'size', 'operation', 'cycle', 'phase', 'calls', 'wall_ms', 'parallel_worker_ms',
+                'hash_ms', 'copy_ms', 'hashed_bytes', 'cloned_bytes', 'copied_bytes', 'reference_limit_fallbacks',
+                'journal_records', 'fallback_count', 'fallback_reason')
+
+
+def fr1_reads(row):
+    """Keep the original call distinct from five repeats and two calls in a fresh process."""
+    probe = row['fr1']
+    limit = probe['cache_entries']
+    require(row['case'] == 'FR1' and type(limit) is int and limit >= 0 and len(probe['repeated']) == 5
+            and len(probe['reopened']) == 2, 'Invalid FR1 probe')
+    digest = row['file_sha256']
+    require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest),
+            'Invalid FR1 file digest')
+    phases = [p for p in row['phases'] if p['operation'] == 'read']
+    original = dict(call_ms=row['call_ms'], file_sha256=row['file_sha256'],
+                    loads=sum(p['calls'] for p in phases if p['phase'] == 'LoadIndex'),
+                    validations=sum(p['calls'] for p in phases if p['phase'] == 'ValidateReadIndex'))
+    for process, samples in [('original', [original, *probe['repeated']]), ('reopened', probe['reopened'])]:
+        for i, sample in enumerate(samples, 1):
+            require(sample['file_sha256'] == row['file_sha256'] and math.isfinite(sample['call_ms'])
+                    and sample['call_ms'] >= 0, f'FR1 {process} read {i}: invalid content or duration')
+            counts = (sample['loads'], sample['validations'])
+            must_load = limit == 0 or (process == 'reopened' and i == 1)
+            require(counts == (1, 0) or (not must_load and counts == (0, 1)),
+                    f'FR1 {process} read {i}: invalid index counts')
+            yield dict(cache_entries=limit, process=process, call=i, call_ms=sample['call_ms'],
+                       loads=counts[0], validations=counts[1], file_sha256=sample['file_sha256'])
+
+
+def diagnostics(out, receipts):
+    """Expand FuFuReFS receipts only. Older runs cannot supply the split or Store counters."""
+    commits, phases, reads = [], [], []
+    seen = set()
+    for row in receipts:
+        init = 'group' in row
+        key = ('Init', row['group']) if init else (row['case'], row['size'])
+        require(key not in seen and row['verified'] and (init or row['ok']), f'Bad or duplicate receipt {key}')
+        seen.add(key)
+        cycles = [] if init else row['cycles']
+        expected = 0 if init or key[0] == 'FR1' else 20 if key[0] == 'W2' else 1
+        require(len(cycles) == expected, f'{key}: invalid cycle count')
+        for i, c in enumerate(cycles, 1):
+            require(c['cycle'] == i, f'{key}: invalid cycle order')
+            checkpoint, publish = c.get('checkpoint_ms'), c.get('publish_ms')
+            if checkpoint is not None or publish is not None:
+                # Stopwatch.GetElapsedTime rounds each interval to 100 ns separately.
+                require(all(t is not None and math.isfinite(t) and t >= 0 for t in (checkpoint, publish))
+                        and math.isclose(checkpoint + publish, c['commit_ms'], abs_tol=0.00011),
+                        f'{key} cycle {i}: invalid Checkpoint/Publish split')
+            commits.append(dict(case=key[0], size=key[1], cycle=i, stage='first' if i == 1 else 'subsequent',
+                                exec_ms=c['exec_ms'], commit_ms=c['commit_ms'], checkpoint_ms=checkpoint,
+                                publish_ms=publish, incremental=c['incremental'], journal_records=c.get('journalRecords'),
+                                fallback_reason=c['fallbackReason'], hashed_files=c['hashedFiles'],
+                                reused_hashes=c['reusedHashes'], scanned_directories=c['scannedDirectories'],
+                                changed_paths=c['changedPaths']))
+        if cycles:
+            for field in ('exec_ms', 'commit_ms'):
+                require(math.isclose(math.fsum(c[field] for c in cycles), row[field], abs_tol=1e-6),
+                        f'{key}: inconsistent {field}')
+        for sample in row.get('phases') or []:
+            require(set(sample) == set(PHASE_FIELDS[2:]), f'{key}: invalid phase fields')
+            require(sample['calls'] > 0 and all(math.isfinite(sample[k]) and sample[k] >= 0
+                    for k in PHASE_FIELDS[5:-1]), f'{key}: invalid phase counters')
+            cycle = sample['cycle']
+            if sample['operation'] == 'commit':
+                require(isinstance(cycle, int) and 1 <= cycle <= expected, f'{key}: invalid phase cycle')
+            else:
+                require(cycle is None, f'{key}: unexpected phase cycle')
+            phases.append(dict(case=key[0], size=key[1], **sample))
+        if row.get('fr1') is not None:
+            reads.extend(fr1_reads(row))
+    require(seen, 'No FuFuReFS receipts')
+    out.mkdir(parents=True, exist_ok=True)
+    write(out / 'commits.csv', commits, COMMIT_FIELDS)
+    write(out / 'phases.csv', phases, PHASE_FIELDS)
+    if reads:
+        write(out / 'fr1.csv', reads)
+    print(f'FuFuReFS diagnostics: {len(commits)} commits, {len(phases)} Store phases')
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument('--from-csv', action='store_true', help='derive timings from an existing full CSV suite only')
+    modes.add_argument('--diagnostics', action='store_true', help='expand local fufu.jsonl and/or ff-*.json without pairing')
     cli.add_argument('raw', type=Path)
     cli.add_argument('out', type=Path)
     args = cli.parse_args()
     base = args.raw
+    if args.from_csv:
+        for path in write_derived(base, args.out):
+            print(path)
+        return
+    if args.diagnostics:
+        receipts = lines(base / 'fufu.jsonl') if (base / 'fufu.jsonl').is_file() else []
+        receipts.extend(json.loads(p.read_bytes()) for p in sorted(base.glob('ff-*.json')))
+        diagnostics(args.out, receipts)
+        return
     plan = (base / 'exchange/plan.json').read_bytes()
     require(hashlib.sha256(plan).hexdigest() == '78993b6fbd60b3d7e81a2f9e0767edfdbda573c4498335cf80acee34067e2f69', 'Input plan changed')
     jobs = json.loads(plan)
@@ -130,10 +229,12 @@ def main():
                 for stage in ('exec_ms', 'commit_ms'):
                     field = f'{s}_{stage}'
                     require(math.isclose(sum(c[field] for c in cycles), data[field]), f'W2 {field}')
-    native = imports(base)
-    args.out.mkdir(parents=True, exist_ok=True)
+    receipts = []
+    native = imports(base, receipts)
+    diagnostics(args.out, receipts + right)
     for name, values in [('init', native), ('paired', rows), ('cycles', cycles), ('checks', checks)]:
         write(args.out / f'{name}.csv', values)
+    write_derived(args.out, args.out)
     for row in rows:
         print('{case:>3} {size:10} {layer_total_ms:10.3f} {fufu_total_ms:10.3f} {fufu_over_layer:8.3f} {faster}'.format(**row))
     for engine in ('layer', 'fufu'):

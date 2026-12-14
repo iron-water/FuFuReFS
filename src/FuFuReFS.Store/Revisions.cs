@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -8,10 +9,33 @@ namespace FuFuReFS.Store;
 internal sealed class DirectoryIndex
 {
     internal Dictionary<string, Item> Items { get; } = new(ReFS.PathComparer);
-    internal Dictionary<Guid, string> Names { get; } = [];
+    internal Dictionary<Guid, string> Names { get; private set; } = [];
     internal Dictionary<string, HashSet<string>> Children { get; } = new(ReFS.PathComparer);
     internal bool Ambiguous { get; private set; }
     private TreeManifest? tree;
+    // A private workspace has rebound these IDs, but no generation contains the vector yet.
+    internal byte[]? PendingIds { get; set; }
+
+    internal bool BindIdentities(byte[] ids, Guid rootId)
+    {
+        if (rootId == Guid.Empty || ids.Length != 16L * Items.Count) return false;
+        var entries = Tree().Entries; // Same ordinal path order on write and replay, regardless of insertion order.
+        var names = new Dictionary<Guid, string>(entries.Count);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var id = new Guid(ids.AsSpan(16 * i, 16));
+            if (id == Guid.Empty || id == rootId || !names.TryAdd(id, entries[i].RelativePath)) return false;
+        }
+        foreach (var (id, path) in names)
+        {
+            var old = Items[path];
+            Items[path] = old with { Entry = old.Entry with { FileId = id } };
+        }
+        Names = names;
+        Ambiguous = false;
+        tree = null;
+        return true;
+    }
     internal int FileCount { get; private set; }
     internal int InternalLinks { get; private set; }
     internal long Bytes { get; private set; }
@@ -36,7 +60,7 @@ internal sealed class DirectoryIndex
         names.Add(path);
         if (item.Entry.FileId is Guid id && !Names.TryAdd(id, path)) Ambiguous = true;
     }
-    internal TreeManifest Tree() => tree ??= new(Items.Values.Select(i => i.Entry).ToArray(), true);
+    internal TreeManifest Tree() => tree ??= new(Items.Values.Select(i => i.Entry).ToArray(), true, deferTreeHash: true);
 }
 
 public sealed partial class SnapshotStore
@@ -49,27 +73,41 @@ public sealed partial class SnapshotStore
     private string ExpiredPath(GenerationId id) => Path.Combine(Generation(id), "data.reclaimed");
     private string CutPath(GenerationId id) => Path.Combine(Generation(id), "history.cut");
     internal Revision ReadRevision(GenerationId id) => ReadManifest(id, false, out _);
-    private Revision ReadManifest(GenerationId id, bool upgrading, out bool legacy)
+    private static byte[] VerifyManifest(Stream stream, bool upgrading, out bool legacy)
     {
-        string path = ManifestPath(id);
-        ReFS.NoLinks(path);
-        using var stream = File.OpenRead(path);
         Span<byte> header = stackalloc byte[6], expected = stackalloc byte[32];
         stream.ReadExactly(header);
         stream.ReadExactly(expected);
         legacy = upgrading && header.SequenceEqual("FFGEN\x01"u8);
-        if ((!legacy && !header.SequenceEqual(Magic)) || !SHA256.HashData(stream).AsSpan().SequenceEqual(expected))
-            throw new InvalidDataException("Invalid checkpoint header or checksum.");
-        stream.Position = 38;
-        using var data = new BrotliStream(stream, CompressionMode.Decompress);
+        if (!legacy && !header.SequenceEqual(Magic)) throw new InvalidDataException("Invalid checkpoint header or checksum.");
+        byte[] digest = SHA256.HashData(stream);
+        if (!digest.AsSpan().SequenceEqual(expected)) throw new InvalidDataException("Invalid checkpoint header or checksum.");
+        return digest;
+    }
+
+    private Revision ReadManifest(GenerationId id, bool upgrading, out bool legacy, List<ManifestStamp>? proof = null)
+    {
+        string path = ManifestPath(id);
+        ReFS.NoLinks(path);
+        using var stream = File.OpenRead(path);
+        var digest = VerifyManifest(stream, upgrading, out legacy);
+        proof?.Add(new(id, digest));
+        var seed = proof == null ? null : readView;
         Revision? r;
-        if (legacy)
+        if (seed?.Initial is { } initial && initial.Id == id && digest.AsSpan().SequenceEqual(seed.Chain[0].Digest))
+            r = initial;
+        else
         {
-            var old = JsonSerializer.Deserialize<LegacyRevision>(data) ?? throw new InvalidDataException(path);
-            r = new(old.Id, old.Parent, old.Depth, old.Cursor, old.RootId, old.PolicyVersion, old.Updates, old.Removed,
-                old.Parent is { } p ? [p] : [], File.GetLastWriteTimeUtc(path), old.Parent == null);
+            stream.Position = 38;
+            using var data = new BrotliStream(stream, CompressionMode.Decompress);
+            if (legacy)
+            {
+                var old = JsonSerializer.Deserialize<LegacyRevision>(data) ?? throw new InvalidDataException(path);
+                r = new(old.Id, old.Parent, old.Depth, old.Cursor, old.RootId, old.PolicyVersion, old.Updates, old.Removed,
+                    old.Parent is { } p ? [p] : [], File.GetLastWriteTimeUtc(path), old.Parent == null);
+            }
+            else r = JsonSerializer.Deserialize<Revision>(data);
         }
-        else r = JsonSerializer.Deserialize<Revision>(data);
         if (r == null || r.Id != id || r.Depth < 0 || (r.Depth == 0) != (r.StorageParent == null) ||
             r.StorageParent == id || r.Updates == null || r.Removed == null || r.CreatedUtc.Kind != DateTimeKind.Utc ||
             r.LogicalParents is null or { Length: > 2 } || r.LogicalParents.Contains(id) ||
@@ -80,9 +118,12 @@ public sealed partial class SnapshotStore
         return r;
     }
 
-    internal DirectoryIndex Load(GenerationId id) => Load(ReadRevision(id));
-    private DirectoryIndex Load(Revision tip)
+    internal DirectoryIndex Load(GenerationId id) => LoadIndex(id, requireAvailable: false, out _);
+    private DirectoryIndex LoadIndex(GenerationId id, bool requireAvailable, out Revision tip, List<ManifestStamp>? proof = null)
     {
+        using var meter = Measure(StorePhase.LoadIndex);
+        if (requireAvailable) EnsureAvailable(id);
+        tip = ReadManifest(id, false, out _, proof);
         var chain = new Stack<Revision>();
         var r = tip;
         while (true)
@@ -90,11 +131,13 @@ public sealed partial class SnapshotStore
             if (chain.TryPeek(out var child) && child.Depth != r.Depth + 1) throw new InvalidDataException("Broken generation chain.");
             chain.Push(r);
             if (r.StorageParent is not { } parent) break;
-            r = ReadRevision(parent);
+            r = ReadManifest(parent, false, out _, proof);
         }
         var index = new DirectoryIndex();
         foreach (var part in chain)
         {
+            if (part.Fork is { ParentIds: { } ids } fork && (part.StorageParent == null || !index.BindIdentities(ids, fork.RootId)))
+                throw new InvalidDataException("Invalid fork identity vector.");
             foreach (string path in part.Removed) index.Set(ReFS.CheckedRelative(path), null);
             // Remove every old identity before rebinding swaps, moves and same-name replacements.
             if (part.StorageParent != null)
@@ -132,8 +175,8 @@ public sealed partial class SnapshotStore
     {
         ArgumentNullException.ThrowIfNull(visit);
         using var access = Enter(ct);
-        var index = LoadAvailable(id);
-        foreach (var item in index.Items.Values)
+        var items = ReadItems(id, ct);
+        foreach (var item in items.Values)
         {
             ct.ThrowIfCancellationRequested();
             if (item.Entry.Kind != EntryKind.File || include?.Invoke(item.Entry) == false) continue;
@@ -146,7 +189,7 @@ public sealed partial class SnapshotStore
     public Stream OpenRead(GenerationId id, string path)
     {
         using var access = Enter();
-        if (!LoadAvailable(id).Items.TryGetValue(ReFS.CheckedRelative(path), out var item) || item.Entry.Kind != EntryKind.File)
+        if (!ReadItems(id).TryGetValue(ReFS.CheckedRelative(path), out var item) || item.Entry.Kind != EntryKind.File)
             throw new FileNotFoundException(path);
         string file = Source(item);
         ReFS.NoLinks(file);
@@ -154,34 +197,97 @@ public sealed partial class SnapshotStore
     }
 
     // Staging keeps partial generations invisible. Only explicit history truncation rewrites a published v2 manifest.
-    private void Save(Revision revision, Action<Item,string> writeFile, CancellationToken ct) =>
+    private byte[] Save(Revision revision, string root, CancellationToken ct) =>
         Stage(revision.Id, stage =>
         {
+            using var meter = Measure(StorePhase.Save);
             var files = revision.Updates.Where(i => i.Owner == revision.Id).ToArray();
-            Parallel.ForEach(files, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Options.CloneOptions.MaxParallelism }, item =>
-            {
-                string dest = Path.Combine(stage, "files", ReFS.CheckedRelative(item.Path));
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                writeFile(item, dest);
-                if (ReFS.HashFile(dest, ct) != item.Entry.Sha256) throw new IOException("File changed during checkpoint: " + item.Path);
-                File.SetAttributes(dest, File.GetAttributes(dest) | FileAttributes.ReadOnly);
-            });
-            return revision;
-        }, ct);
+            if (files.Length == 0) return revision;
 
-    private bool Stage(GenerationId id, Func<string, Revision?> build, CancellationToken ct)
+            // Only this operation can populate the new private staging tree. Sorted siblings normally share a parent.
+            string destination = Path.Combine(stage, "files");
+            string? lastParent = null;
+            foreach (var item in files)
+            {
+                ct.ThrowIfCancellationRequested();
+                string relative = ReFS.CheckedRelative(item.Path);
+                string parent = Path.GetDirectoryName(relative)!;
+                if (parent == lastParent) continue;
+                ReFS.PrivateDirectory(Path.Combine(destination, parent));
+                lastParent = parent;
+            }
+            var options = FileOptions;
+            uint cluster = ReFS.ClusterForTree(root, destination, options.Mode);
+            if (files.Length == 1 || Options.CloneOptions.MaxParallelism == 1)
+            {
+                using var copier = new ReFS.ManifestCopyWorker(cluster, options);
+                var worker = meter == null ? null : new FileMeter();
+                try { foreach (var item in files) SaveFile(root, destination, item, copier, worker, ct); }
+                finally { meter?.AddWorker(worker!); }
+                return revision;
+            }
+            try
+            {
+                Parallel.ForEach(files, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Options.CloneOptions.MaxParallelism },
+                    () => (Copier: new ReFS.ManifestCopyWorker(cluster, options), Meter: meter == null ? null : new FileMeter()),
+                    (item, _, worker) =>
+                    {
+                        SaveFile(root, destination, item, worker.Copier, worker.Meter, ct);
+                        return worker;
+                    }, worker =>
+                    {
+                        worker.Copier.Dispose();
+                        meter?.AddWorker(worker.Meter!);
+                    });
+            }
+            catch (AggregateException error) when (error.InnerExceptions.Count == 1)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
+            }
+            return revision;
+        }, ct) ?? throw new InvalidOperationException("Checkpoint did not produce a manifest.");
+
+    private static void SaveFile(string root, string destination, Item item, ReFS.ManifestCopyWorker copier,
+        FileMeter? meter, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        string source = Path.Combine(root, item.Path);
+        string dest = Path.Combine(destination, item.Path);
+        long start = meter == null ? 0 : Stopwatch.GetTimestamp();
+        ReFS.NoLinks(source); // The caller owns this path. Never cache checks of its ancestors.
+        using var handle = OperatingSystem.IsWindows() ? Native.CreateNewWrite(Native.LongPath(dest), readBack: true) : null;
+        var report = handle == null ? copier.Copy(source, dest, item.Entry, item.Attributes, ct)
+            : copier.StageWindows(source, handle, item.Entry, item.Attributes, ct);
+        meter?.Copied(start, report);
+
+        // Read the actual staged data, including cloned ranges. Windows retains exclusive access through sealing.
+        long hashStart = meter == null ? 0 : Stopwatch.GetTimestamp();
+        if (handle != null) Native.SeekBegin(handle, 0);
+        using var data = handle == null ? new FileStream(dest, FileMode.Open, FileAccess.Read, FileShare.Read, 1)
+            : new FileStream(handle, FileAccess.Read, 1);
+        string digest = ReFS.HashFile(data, ct, out long bytes);
+        meter?.Hashed(hashStart, bytes);
+        if (bytes != item.Entry.Length || digest != item.Entry.Sha256)
+            throw new IOException("File changed during checkpoint: " + item.Path);
+        if (handle != null) File.SetAttributes(handle, File.GetAttributes(handle) | FileAttributes.ReadOnly);
+        else File.SetAttributes(dest, File.GetAttributes(dest) | FileAttributes.ReadOnly);
+    }
+
+    private byte[]? Stage(GenerationId id, Func<string, Revision?> build, CancellationToken ct)
     {
         string path = Generation(id), stage = path + ".building";
+        ReFS.NoLinks(Path.GetDirectoryName(stage)!);
         Native.NewDirectory(stage);
         try
         {
             var revision = build(stage);
-            if (revision == null) return false;
+            if (revision == null) return null;
             ct.ThrowIfCancellationRequested();
-            WriteManifest(Path.Combine(stage, "manifest.bin"), revision);
+            using var meter = Measure(StorePhase.PublishManifest);
+            var digest = WriteManifest(Path.Combine(stage, "manifest.bin"), revision);
             ct.ThrowIfCancellationRequested();
             Directory.Move(stage, path);
-            return true;
+            return digest;
         }
         finally { if (Directory.Exists(stage)) ReFS.DeleteDirectory(stage); }
     }

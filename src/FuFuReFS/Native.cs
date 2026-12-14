@@ -92,9 +92,11 @@ internal static unsafe class Native
         throw IoError(err, longPath);
     }
 
-    internal static SafeFileHandle CreateNewWrite(string longPath)
+    internal static SafeFileHandle CreateNewWrite(string longPath, bool readBack = false)
     {
-        var h = CreateFileW(longPath, FileWriteData | FileWriteAttributes | Synchronize, 0, 0, CreateNew, SequentialScan, 0);
+        uint access = FileWriteData | FileWriteAttributes | Synchronize;
+        if (readBack) access |= FileReadData | FileReadAttributes;
+        var h = CreateFileW(longPath, access, 0, 0, CreateNew, SequentialScan, 0);
         if (!h.IsInvalid) return h;
         int err = Marshal.GetLastPInvokeError();
         h.Dispose();
@@ -285,6 +287,10 @@ internal static unsafe class Native
     }
 
     internal static SafeFileHandle OpenDirectoryList(string path) => OpenLink(path, FileReadData | FileReadAttributes);
+
+    // Used while the newly created destination is still open exclusively. No second path lookup.
+    internal static Guid? TryFileIdentity(SafeFileHandle handle) =>
+        GetFileInformationByHandleEx(handle, 18, out var info, sizeof(FileIdInfo)) && info.Id != Guid.Empty ? info.Id : null;
 
     internal static Guid FileIdentity(string path)
     {

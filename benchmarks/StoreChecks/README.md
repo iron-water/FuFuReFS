@@ -64,5 +64,5 @@ StoreChecks <command> <parent> [options]
 
 ## 限制
 
-- 本说明依据 `Program.cs`、`Support.cs` 与各检查类编写；实际运行示例与结果见 `../../docs/FuFuReFS-后续提案验收.md`，本文件不记录数值。
+- 各检查的实际判定条件见 `Program.cs`、`Support.cs` 与对应检查类。
 - 具体检查逻辑位于 `FuFuReFS.Store.Checks` 下的 `Smoke`、`PublishChecks`、`CrashChecks`、`CheckpointChecks`、`CreateChecks`、`LeaseChecks` 与 `Report`，本文件不重复其内部细节。

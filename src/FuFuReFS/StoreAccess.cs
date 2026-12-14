@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Microsoft.Win32.SafeHandles;
 [assembly: InternalsVisibleTo("FuFuReFS.Store")]
 
 namespace FuFuReFS;
@@ -14,7 +15,7 @@ public static partial class ReFS
         return new(path, kind, FileId: id, LinkTarget: inside ? Path.GetRelativePath(root, target) : target, InternalAbsolute: inside);
     }
 
-    // Store has already validated the source file and destination parent for each entry.
+    // Store validates source paths per file and prepares private staging parents before dispatch.
     // Select the volume pair once per operation and reuse each worker's copy buffer.
     internal static uint ClusterForTree(string source, string destination, CloneMode mode) =>
         Cluster(source, Path.Combine(destination, "entry"), mode);
@@ -22,16 +23,29 @@ public static partial class ReFS
     internal sealed class ManifestCopyWorker(uint cluster, CloneOptions options) : IDisposable
     {
         private byte[]? buffer;
-        internal CloneReport Copy(string source, string destination, TreeEntry entry, FileAttributes attributes, CancellationToken ct)
+        internal Guid? DestinationId { get; set; }
+        internal CloneReport Copy(string source, string destination, TreeEntry entry, FileAttributes attributes, CancellationToken ct,
+            bool trackIdentity = false)
         {
             var timestamp = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc);
             var report = OperatingSystem.IsWindows()
                 ? CopyFileWindows(Native.LongPath(source), Native.LongPath(destination), entry.Length, timestamp.ToFileTimeUtc(),
-                    attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, false, null, ct)
-                : CopyFilePortable(source, destination, timestamp, options,
-                    buffer ??= System.Buffers.ArrayPool<byte>.Shared.Rent(InitialWorkerBufferBytes), null, ct);
+                    attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, false, null, ct, trackIdentity ? this : null)
+                : CopyFilePortable(source, destination, timestamp, options, buffer ??= RentPortableBuffer(options), null, ct);
             if (report.CopiedBytes + report.ClonedBytes != entry.Length) throw new IOException("Unexpected snapshot length: " + entry.RelativePath);
             return report;
+        }
+
+        // The caller owns the exclusive staging handle through verification and sealing, including failure cleanup.
+        internal CloneReport StageWindows(string source, SafeFileHandle output, TreeEntry entry, FileAttributes attributes, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var input = Native.OpenRead(Native.LongPath(source));
+            if (entry.FileId is Guid id && Native.TryFileIdentity(input) != id)
+                throw new IOException("Source replaced during checkpoint: " + entry.RelativePath);
+            var timestamp = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc);
+            return CopyContentsWindows(input, output, entry.Length, timestamp.ToFileTimeUtc(),
+                attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, true, null, ct, entry);
         }
 
         public void Dispose()

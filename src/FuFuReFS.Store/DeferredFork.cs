@@ -36,8 +36,7 @@ public sealed partial class SnapshotStore
         {
             if (File.Exists(state)) throw new IOException("Already attached. Use OpenWorkspace instead.");
             if (!File.Exists(ManifestPath(id))) throw new FileNotFoundException("The snapshot was removed.", ManifestPath(id));
-            if (File.Exists(ExpiredPath(id))) throw new InvalidOperationException("The snapshot data was reclaimed.");
-            var (revision, index) = AcquireIndex(id);
+            var (revision, index) = AcquireIndex(id, forFork: true, ct);
             Native.NewDirectory(root);
             created = true;
             var binding = new Binding(root, true, id, id, Identity(root));
@@ -73,10 +72,11 @@ public sealed partial class SnapshotStore
                 foreach (var item in rest) first.Set(item.Path, item);
                 rest.Clear();
             }
-            Apply(root, new(), first, ct);
+            var tracking = ForkBaseline.Begin(root, revision, index, Options);
+            Apply(root, new(), first, ct, tracking: tracking);
             ct.ThrowIfCancellationRequested();
             var ws = new Workspace(this, binding, lease);
-            ws.StartFill(revision, index, rest, options.BatchSize, ct);
+            ws.StartFill(revision, index, rest, options.BatchSize, ct, tracking);
             return ws;
         }
         catch
@@ -121,12 +121,12 @@ public sealed partial class SnapshotStore
 public sealed partial class Workspace
 {
     private BackgroundFill? fill;
-    internal void StartFill(Revision basis, DirectoryIndex contents, List<Item> items, int batchSize, CancellationToken ct)
+    internal void StartFill(Revision basis, DirectoryIndex contents, List<Item> items, int batchSize, CancellationToken ct, ForkBaseline? tracking)
     {
         // Background readers finish before any checkpoint can take ownership of this index.
         revision = basis;
         index = contents;
-        fill = new BackgroundFill(Store, binding, contents, items, batchSize, ct);
+        fill = new BackgroundFill(Store, binding, contents, items, batchSize, ct, tracking);
     }
 
     public bool IsMaterialized
@@ -176,18 +176,18 @@ public sealed partial class Workspace
         private TaskCompletionSource progress = Signal();
         private readonly CancellationTokenSource lifetime;
         private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal Task Completion { get; }
+        internal Task<Binding> Completion { get; }
         internal int Remaining { get { lock (sync) return pending.Count; } }
 
-        internal BackgroundFill(SnapshotStore store, Binding binding, DirectoryIndex index, List<Item> items, int batchSize, CancellationToken ct)
+        internal BackgroundFill(SnapshotStore store, Binding binding, DirectoryIndex index, List<Item> items, int batchSize, CancellationToken ct, ForkBaseline? tracking)
         {
             source = index;
             pending = items.Select(x => x.Path).ToHashSet(ReFS.PathComparer);
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            Completion = Task.Run(() => Run(store, binding, items, batchSize, lifetime.Token));
+            Completion = Task.Run(() => Run(store, binding, items, batchSize, lifetime.Token, tracking));
         }
 
-        private void Run(SnapshotStore store, Binding binding, List<Item> items, int size, CancellationToken ct)
+        private Binding Run(SnapshotStore store, Binding binding, List<Item> items, int size, CancellationToken ct, ForkBaseline? tracking)
         {
             try
             {
@@ -222,7 +222,7 @@ public sealed partial class Workspace
                     using (store.Enter(ct))
                     {
                         VerifyRoot(binding);
-                        try { store.Apply(binding.Root, new(), batch, ct, reservations); }
+                        try { store.Apply(binding.Root, new(), batch, ct, reservations, tracking: tracking); }
                         catch (AggregateException ex) when (ex.Flatten().InnerExceptions.All(e => e is IOException or UnauthorizedAccessException))
                         {
                             throw new IOException("Deferred copy failed. Existing paths were not overwritten.", ex);
@@ -239,7 +239,10 @@ public sealed partial class Workspace
                 {
                     VerifyRoot(binding);
                     ct.ThrowIfCancellationRequested();
+                    binding = store.FinishFork(binding, tracking, ct);
+                    ct.ThrowIfCancellationRequested();
                     SnapshotStore.Write(store.WorkspaceFile(binding.Root, ".json"), binding);
+                    return binding;
                 }
             }
             finally

@@ -12,8 +12,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../FuFuReFS/FuFuReFS.csproj" />
-    <None Include="../../docs/FuFuReFS-分代工作区.md" Pack="true" PackagePath="README.md" Condition="Exists('../../docs/FuFuReFS-分代工作区.md')" />
-    <None Include="../../README.md" Pack="true" PackagePath="/" Condition="!Exists('../../docs/FuFuReFS-分代工作区.md')" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
   </ItemGroup>
 </Project>

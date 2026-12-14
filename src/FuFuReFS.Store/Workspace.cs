@@ -1,22 +1,35 @@
+using System.Diagnostics;
+
 namespace FuFuReFS.Store;
 
 public sealed partial class SnapshotStore
 {
     // A reopened handle can take the last verified index only for the exact immutable generation.
-    private (Revision Revision, DirectoryIndex Index)? spare;
+    private (Revision Revision, DirectoryIndex Index, ManifestStamp[]? Proof)? spare;
     private readonly object spareGate = new();
     internal void ReleaseIndex(Revision revision, DirectoryIndex index)
     {
-        lock (spareGate) spare = (revision, index);
+        if (index.PendingIds != null) return;
+        lock (spareGate) spare = (revision, index, null);
     }
-    internal (Revision Revision, DirectoryIndex Index) AcquireIndex(GenerationId id)
+    internal (Revision Revision, DirectoryIndex Index) AcquireIndex(GenerationId id, bool forFork = false, CancellationToken ct = default)
     {
+        if (forFork) EnsureAvailable(id);
+        (Revision Revision, DirectoryIndex Index, ManifestStamp[]? Proof)? candidate = null;
         lock (spareGate)
         {
-            if (spare is { } value && value.Revision.Id == id) { spare = null; return value; }
+            if (spare is { } value && value.Revision.Id == id && (!forFork || value.Proof != null))
+            {
+                candidate = value;
+                spare = null;
+            }
         }
-        var revision = ReadRevision(id);
-        return (revision, Load(revision));
+        if (candidate is { } cached && (!forFork || Matches(cached.Proof!, ct)))
+            return (cached.Revision, cached.Index);
+        // Initialize supplies the serialized seed even before any branch has been created.
+        var index = LoadIndex(id, requireAvailable: false, out var revision,
+            forFork && readView?.Initial?.Id == id ? new List<ManifestStamp>() : null);
+        return (revision, index);
     }
 
     public Workspace Fork(string branch, string destination, CancellationToken ct = default) =>
@@ -27,27 +40,34 @@ public sealed partial class SnapshotStore
         Connect(directory, branch, false, ct);
     public Workspace OpenWorkspace(string directory) => Connect(directory, null, false, default);
 
-    internal DirectoryIndex PrepareFork(GenerationId id, string destination, CancellationToken ct)
+    internal DirectoryIndex PrepareFork(GenerationId id, string destination, CancellationToken ct, out ForkBaseline? tracking)
     {
         using var access = Enter(ct);
         var path = CheckRoot(destination);
         ReFS.NoLinks(Path.GetDirectoryName(path)!);
-        var target = LoadAvailable(id);
+        var (basis, target) = AcquireIndex(id, forFork: true, ct);
         Native.NewDirectory(path);
-        try { Apply(path, new(), target, ct); return target; }
+        try
+        {
+            tracking = ForkBaseline.Begin(path, basis, target, Options);
+            Apply(path, new(), target, ct, tracking: tracking);
+            return target;
+        }
         catch { ReFS.DeleteDirectory(path); throw; }
     }
 
-    internal Workspace AdoptPrepared(string branch, string destination, GenerationId expected, CancellationToken ct) =>
-        Connect(destination, branch, false, ct, expected);
+    internal Workspace AdoptPrepared(string branch, string destination, GenerationId expected, ForkBaseline? tracking, CancellationToken ct) =>
+        Connect(destination, branch, false, ct, expected, tracking);
 
-    private Workspace Connect(string directory, string? branch, bool fork, CancellationToken ct, GenerationId? prepared = null)
+    private Workspace Connect(string directory, string? branch, bool fork, CancellationToken ct, GenerationId? prepared = null,
+        ForkBaseline? tracking = null)
     {
         using var access = Enter(ct);
         string root = CheckRoot(directory);
         string state = WorkspaceFile(root, ".json");
         var lease = AtomicFiles.Lock(WorkspaceFile(root, ".lease"), ct);
         bool created = false;
+        (Revision Revision, DirectoryIndex Index)? loaded = null;
         try
         {
             Binding binding;
@@ -66,18 +86,23 @@ public sealed partial class SnapshotStore
                 var id = branch == null ? prepared!.Value : Head(branch);
                 if (fork)
                 {
-                    var target = LoadAvailable(id);
+                    var (basis, target) = AcquireIndex(id, forFork: true, ct);
                     ReFS.NoLinks(Path.GetDirectoryName(root) ?? throw new IOException("Cannot fork a volume root."));
                     Native.NewDirectory(root);
                     created = true;
-                    Apply(root, new(), target, ct);
+                    loaded = (basis, target);
+                    tracking = ForkBaseline.Begin(root, basis, target, Options);
+                    Apply(root, new(), target, ct, tracking: tracking);
                 }
                 ReFS.NoLinks(root);
                 if (prepared != null && prepared != id) throw new IOException("Stale pool entry.");
                 binding = new(root, fork || prepared != null, id, id, Identity(root));
+                binding = FinishFork(binding, tracking, ct);
+                if (tracking != null && binding.ForkSeed != null) loaded = (tracking.Basis, tracking.Index);
+                ct.ThrowIfCancellationRequested();
                 Write(state, binding, false);
             }
-            return new(this, binding, lease);
+            return new(this, binding, lease, loaded);
         }
         catch
         {
@@ -99,7 +124,7 @@ public sealed partial class SnapshotStore
     }
 
     private const FileAttributes PortableFlags = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System | FileAttributes.Archive;
-    private void VerifyLive(string root, Item item, CancellationToken ct)
+    private void VerifyLive(string root, Item item, CancellationToken ct, FileMeter? meter)
     {
         string full = Path.Combine(root, item.Path);
         ReFS.NoLinks(Path.GetDirectoryName(full)!);
@@ -110,7 +135,7 @@ public sealed partial class SnapshotStore
             {
                 EntryKind.Directory => link || !dir,
                 EntryKind.File => link || dir || File.GetLastWriteTimeUtc(full).Ticks != item.Entry.LastWriteUtcTicks ||
-                    ReFS.HashFile(full, ct) != item.Entry.Sha256,
+                    (meter?.Hash(full, ct) ?? ReFS.HashFile(full, ct)) != item.Entry.Sha256,
                 _ => !link || ReFS.CaptureLink(root, item.Path, dir, item.Entry.FileId) != (item.Entry with { SnapshotOnly = false })
             })) throw new IOException("Workspace changed during update: " + item.Path);
     }
@@ -130,8 +155,9 @@ public sealed partial class SnapshotStore
     }
 
     internal int Apply(string root, DirectoryIndex before, DirectoryIndex after, CancellationToken ct,
-        IReadOnlyDictionary<string, string>? reservations = null, bool privateCopy = false)
+        IReadOnlyDictionary<string, string>? reservations = null, bool privateCopy = false, ForkBaseline? tracking = null)
     {
+        using var meter = Measure(StorePhase.Apply);
         // Never recursively delete a directory during restore. An ignored or newly created child blocks removal.
         var remove = before.Items.Values.Where(i => !i.Same(after.Items.GetValueOrDefault(i.Path)) && PolicyOf(i.Path) != EntryPolicy.Exclude).ToArray();
         var add = after.Items.Values.Where(i => !i.Same(before.Items.GetValueOrDefault(i.Path)) && PolicyOf(i.Path) != EntryPolicy.Exclude).ToArray();
@@ -145,23 +171,25 @@ public sealed partial class SnapshotStore
             ct.ThrowIfCancellationRequested();
             string source = reservations.TryGetValue(item.Path, out var reserved) ? reserved : Source(item);
             ReFS.NoLinks(source);
-            if (new FileInfo(source).Length != item.Entry.Length) throw new InvalidDataException("Invalid source: " + item.Path);
+            var sourceInfo = new FileInfo(source);
+            if (sourceInfo.Length != item.Entry.Length) throw new InvalidDataException("Invalid source: " + item.Path);
+            tracking?.CheckSource(sourceInfo);
             sources.Add(item.Path, source);
         }
         // Validate every replacement before deleting any live content. A fork has no prior work at risk.
         if (!privateCopy && remove.Length > 0)
             foreach (var file in copies)
-                if (ReFS.HashFile(sources[file.Path], ct) != file.Entry.Sha256)
+                if ((meter?.Hash(sources[file.Path], ct) ?? ReFS.HashFile(sources[file.Path], ct)) != file.Entry.Sha256)
                     throw new InvalidDataException("Corrupt generation file: " + file.Path);
         // Live workspaces need preflight validation before any deletion. A failed private warm copy is discarded.
-        if (!privateCopy) foreach (var old in remove) VerifyLive(root, old, ct);
+        if (!privateCopy) foreach (var old in remove) VerifyLive(root, old, ct, meter);
         foreach (var old in remove.OrderByDescending(i => i.Path.Length))
         {
             ct.ThrowIfCancellationRequested();
             var full = Path.Combine(root, old.Path);
             if (old.Entry.Kind == EntryKind.Directory && after.Items.GetValueOrDefault(old.Path)?.Entry.Kind == EntryKind.Directory &&
                 after.Items[old.Path].Path == old.Path) continue;
-            VerifyLive(root, old, ct);
+            VerifyLive(root, old, ct, meter);
             if (old.Entry.Kind == EntryKind.Directory) Directory.Delete(full);
             else ReFS.DeleteSingleEntry(full, old.Entry.Kind is EntryKind.DirectoryLink or EntryKind.Junction);
         }
@@ -175,15 +203,23 @@ public sealed partial class SnapshotStore
         }
         Parallel.ForEach(copies,
             new ParallelOptions { MaxDegreeOfParallelism = Options.CloneOptions.MaxParallelism, CancellationToken = ct },
-            () => new ReFS.ManifestCopyWorker(cluster, options), (i, _, worker) =>
+            () => (Copier: new ReFS.ManifestCopyWorker(cluster, options), Meter: meter == null ? null : new FileMeter()),
+            (i, _, worker) =>
             {
                 string file = Path.Combine(root, i.Path);
                 ReFS.NoLinks(Path.GetDirectoryName(file)!);
-                worker.Copy(sources[i.Path], file, i.Entry, i.Attributes, ct);
+                long start = worker.Meter == null ? 0 : Stopwatch.GetTimestamp();
+                var report = worker.Copier.Copy(sources[i.Path], file, i.Entry, i.Attributes, ct, tracking != null);
+                tracking?.Copied(i.Path, worker.Copier.DestinationId);
+                worker.Meter?.Copied(start, report);
                 if (OperatingSystem.IsWindows()) File.SetAttributes(file, i.Attributes & PortableFlags);
                 else if (i.Entry.Mode is { } mode) File.SetUnixFileMode(file, mode);
                 return worker;
-            }, worker => worker.Dispose());
+            }, worker =>
+            {
+                worker.Copier.Dispose();
+                meter?.AddWorker(worker.Meter!);
+            });
         foreach (var i in add.Where(i => i.Entry.Kind is not (EntryKind.File or EntryKind.Directory)))
         {
             ct.ThrowIfCancellationRequested();
@@ -216,11 +252,32 @@ public sealed partial class Workspace : IDisposable, IAsyncDisposable
     public string Root => binding.Root;
     public GenerationId Base => binding.Base;
     public GenerationId Current => binding.Current;
-    internal Workspace(SnapshotStore store, Binding state, FileStream handle) => (Store, binding, lease) = (store, state, handle);
+    internal Workspace(SnapshotStore store, Binding state, FileStream handle, (Revision Revision, DirectoryIndex Index)? loaded = null)
+    {
+        (Store, binding, lease) = (store, state, handle);
+        if (loaded is { } cached)
+        {
+            index = cached.Index;
+            revision = ForkBaseline.Restore(state, cached.Revision, index, store.Options.PolicyVersion);
+        }
+    }
+
+    private void EnsureIndex()
+    {
+        if (index != null && revision != null) return;
+        (revision, index) = Store.AcquireIndex(Current);
+        revision = ForkBaseline.Restore(binding, revision, index, Store.Options.PolicyVersion);
+    }
     internal void CheckOpen(CancellationToken ct = default)
     {
         CheckIdentity();
-        if (fill != null) fill.Completion.WaitAsync(ct).GetAwaiter().GetResult();
+        if (fill != null)
+        {
+            binding = fill.Completion.WaitAsync(ct).GetAwaiter().GetResult();
+            fill.Release();
+            fill = null;
+            revision = ForkBaseline.Restore(binding, revision!, index!, Store.Options.PolicyVersion);
+        }
     }
     private void CheckIdentity()
     {
@@ -230,7 +287,7 @@ public sealed partial class Workspace : IDisposable, IAsyncDisposable
     }
     internal void Advance(GenerationId current, GenerationId? baseline = null)
     {
-        var next = binding with { Current = current, Base = baseline ?? Base };
+        var next = binding with { Current = current, Base = baseline ?? Base, ForkSeed = current == Current ? binding.ForkSeed : null };
         SnapshotStore.Write(Store.WorkspaceFile(Root, ".json"), next);
         binding = next;
         if (revision?.Id != current) { index = null; revision = null; }
@@ -238,9 +295,10 @@ public sealed partial class Workspace : IDisposable, IAsyncDisposable
     internal CaptureResult Capture(CancellationToken ct, GenerationId? mergedParent = null)
     {
         CheckOpen(ct);
-        var (prior, old) = index != null && revision != null ? (revision, index) : Store.AcquireIndex(Current);
+        EnsureIndex();
+        var old = index!;
         index = null; // Do not retain mutations of an unpublished index after cancellation or failure.
-        var result = Store.Capture(Root, prior, old, ct, mergedParent);
+        var result = Store.Capture(Root, revision!, old, ct, mergedParent);
         ct.ThrowIfCancellationRequested();
         Advance(result.Report.Id);
         index = result.Index;
@@ -254,8 +312,8 @@ public sealed partial class Workspace : IDisposable, IAsyncDisposable
         {
             CheckOpen(ct);
             using var access = Store.Enter(ct);
-            if (index == null || revision == null) (revision, index) = Store.AcquireIndex(Current);
-            return Store.Inspect(Root, revision, index, ct);
+            EnsureIndex();
+            return Store.Inspect(Root, revision!, index!, ct);
         }
     }
     public Checkpoint Checkpoint(CancellationToken ct = default)

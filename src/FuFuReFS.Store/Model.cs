@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -14,6 +15,11 @@ public readonly record struct GenerationId(string Value)
 
 public sealed record StoreOptions
 {
+    /// <summary>Admission limits for explicit deferred destruction. Zero disables queuing.</summary>
+    public int MaxPendingReclaims { get; init; } = 16;
+    /// <summary>Maximum queued logical bytes, including modified and untracked regular files.</summary>
+    public long MaxPendingReclaimBytes { get; init; } = 8L << 30;
+    /// <summary>MaxParallelism bounds content hashing and copy workers per operation. Path policies run serially within a scan.</summary>
     public CloneOptions CloneOptions { get; init; } = new();
     public Func<string, EntryPolicy>? Policy { get; init; }
     /// <summary>Change this identifier when the path policy changes to force a fresh index.</summary>
@@ -21,6 +27,10 @@ public sealed record StoreOptions
     public int CompactEvery { get; init; } = 32;
     public int RotateAfter { get; init; } = 8000;
     public bool UseJournalNames { get; init; }
+    /// <summary>Collect per-instance phase totals for SnapshotStore.TakeTimings. Off by default.</summary>
+    public bool CollectTimings { get; init; }
+    /// <summary>Maximum entries in the last generation retained for OpenRead and VisitFiles. Zero disables reuse.</summary>
+    public int ReadIndexCacheEntries { get; init; } = 65_536;
     /// <summary>Opt in to trusting identity, size and mtime without journal continuity. Can miss same-metadata edits.</summary>
     public bool TrustMetadataOnRescan { get; init; }
     public int MaxFiles { get; init; } = int.MaxValue;
@@ -53,10 +63,19 @@ internal sealed record Item(TreeEntry Entry, GenerationId? Owner, FileAttributes
 }
 internal sealed record Revision(GenerationId Id, GenerationId? StorageParent, int Depth, UsnCursor? Cursor, Guid? RootId,
     string PolicyVersion, Item[] Updates, string[] Removed, GenerationId[] LogicalParents, DateTime CreatedUtc,
-    bool HistoryTruncated = false);
+    bool HistoryTruncated = false)
+{
+    // Old v2 readers cannot replay an identity overlay. Leave their RootId and Cursor null until compaction.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ForkTracking? Fork { get; init; }
+}
 public sealed record RevisionInfo(GenerationId Id, GenerationId? StorageParent, int Depth,
     IReadOnlyList<GenerationId> LogicalParents, DateTime CreatedUtc, bool HistoryTruncated, bool DataReclaimed);
-internal sealed record Binding(string Root, bool Owned, GenerationId Base, GenerationId Current, Guid? Identity, bool Incomplete = false);
+internal sealed record Binding(string Root, bool Owned, GenerationId Base, GenerationId Current, Guid? Identity, bool Incomplete = false)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ForkSeed { get; init; }
+}
 internal sealed record Pointer(string Name, GenerationId Id);
 
 public sealed partial class SnapshotStore
@@ -85,12 +104,16 @@ public sealed partial class SnapshotStore
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CompactEvery, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.RotateAfter, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxFiles);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxPendingReclaims);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxPendingReclaimBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.ReadIndexCacheEntries);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxLogicalBytes);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CloneOptions.MaxParallelism, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CloneOptions.CopyBufferBytes, 4096);
         ArgumentOutOfRangeException.ThrowIfNegative(options.CloneOptions.SmallFileBytes);
         if (!Enum.IsDefined(options.CloneOptions.Mode)) throw new ArgumentOutOfRangeException(nameof(options));
         Options = options;
+        timings = options.CollectTimings ? [] : null;
         Root = ReFS.PrivateDirectory(Canonical(root));
         string marker = Path.Combine(Root, "format");
         using var init = AtomicFiles.Lock(Path.Combine(Root, ".open.lock"), default);
@@ -109,6 +132,7 @@ public sealed partial class SnapshotStore
             ReFS.PrivateDirectory(Path.Combine(Root, area));
         if (!File.Exists(PathIn("locks", "gc"))) Write(PathIn("locks", "gc"), 1, false);
         if (found != format) Upgrade(marker, format);
+        ResumeReclaims();
     }
     public static SnapshotStore Open(string root, StoreOptions? options = null) => new(root, options ?? new());
 
@@ -154,11 +178,12 @@ public sealed partial class SnapshotStore
     {
         using var access = Enter();
         using var guard = LockBranch(branch, default);
-        var revision = ReadAvailable(from);
-        var index = Load(revision);
+        var chain = Options.ReadIndexCacheEntries == 0 ? null : new List<ManifestStamp>();
+        var index = LoadIndex(from, requireAvailable: true, out var revision, chain);
+        var proof = RememberIndex(index, chain, sharedWithWriter: true);
         Write(HeadPath(branch), new Pointer(branch, from), false);
-        // A subsequent deferred fork can take this already verified immutable index.
-        ReleaseIndex(revision, index);
+        // A subsequent fork can verify the chain and take exclusive ownership of this mutable copy.
+        lock (spareGate) spare = (revision, index, proof);
     }
     public bool DeleteBranch(string branch, GenerationId expected)
     {
@@ -177,6 +202,7 @@ public sealed partial class SnapshotStore
         var first = Capture(root, null, null, ct);
         ct.ThrowIfCancellationRequested();
         Write(HeadPath(branch), new Pointer(branch, first.Revision.Id), false);
+        RememberInitial(first.Revision, first.ManifestDigest);
         ReleaseIndex(first.Revision, first.Index);
         return first.Revision.Id;
     }

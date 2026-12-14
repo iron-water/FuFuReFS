@@ -1,0 +1,16 @@
+layout,stage,kind,logical_bytes,allocation_size,files
+tight,before,index.json,1188037,1191936,1
+tight,before,pack,10240000,10240000,1
+tight,fork,file,1024,1024,10000
+tight,after,index.json,890303,892928,1
+tight,after,pack,7680000,7680000,1
+loose,before,file,1024,1024,10000
+loose,before,index.json,1128891,1130496,1
+loose,fork,file,1024,1024,10000
+loose,after,file,1024,1024,7500
+loose,after,index.json,846391,847872,1
+aligned,before,index.json,1196173,1200128,1
+aligned,before,pack,40960000,40960000,1
+aligned,fork,file,1024,1024,10000
+aligned,after,index.json,896173,897024,1
+aligned,after,pack,30720000,30720000,1

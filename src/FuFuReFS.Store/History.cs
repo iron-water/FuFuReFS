@@ -25,8 +25,9 @@ public sealed partial class SnapshotStore
         Write(marker, format);
     }
 
-    private static void WriteManifest(string path, Revision revision)
+    private static byte[] WriteManifest(string path, Revision revision)
     {
+        byte[] digest;
         var temp = path + ".pending";
         if (File.Exists(temp)) ReFS.DeleteSingleEntry(temp, false);
         try
@@ -38,7 +39,7 @@ public sealed partial class SnapshotStore
                 using (var compressed = new BrotliStream(output, CompressionLevel.Fastest, leaveOpen: true))
                     JsonSerializer.Serialize(compressed, revision);
                 output.Position = 38;
-                byte[] digest = SHA256.HashData(output);
+                digest = SHA256.HashData(output);
                 output.Position = 6;
                 output.Write(digest);
                 output.Flush(true);
@@ -46,6 +47,7 @@ public sealed partial class SnapshotStore
             File.SetAttributes(temp, File.GetAttributes(temp) | FileAttributes.ReadOnly);
             if (File.Exists(path)) File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
             File.Move(temp, path, true);
+            return digest;
         }
         finally
         {
@@ -55,13 +57,12 @@ public sealed partial class SnapshotStore
         }
     }
 
-    private Revision ReadAvailable(GenerationId id)
+    private void EnsureAvailable(GenerationId id)
     {
         if (File.Exists(ExpiredPath(id))) throw new InvalidOperationException($"Generation {id} has only metadata. Its data was reclaimed.");
-        return ReadRevision(id);
     }
 
-    internal DirectoryIndex LoadAvailable(GenerationId id) => Load(ReadAvailable(id));
+    internal DirectoryIndex LoadAvailable(GenerationId id) => LoadIndex(id, requireAvailable: true, out _);
 
     /// <summary>Reads ancestry and availability even when only the manifest is retained.</summary>
     public RevisionInfo GetRevision(GenerationId id)

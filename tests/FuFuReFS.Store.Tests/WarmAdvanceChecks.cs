@@ -57,6 +57,13 @@ internal static class WarmAdvanceChecks
         Check(File.ReadAllText(Path.Combine(lease.Destination, "f0.txt")) == "rolled", "the roll forward applied the new content");
         Check(File.ReadAllText(Path.Combine(lease.Destination, "f3.txt")) == "seed-3", "the roll forward kept untouched files");
         Check(pool.Snapshot() is { Adopted: 1, Advanced: 1 }, "adoption keeps the roll forward counters");
+        var file = Path.Combine(lease.Destination, "f3.txt");
+        var stamp = File.GetLastWriteTimeUtc(file);
+        File.WriteAllText(file, "EDIT-3");
+        File.SetLastWriteTimeUtc(file, stamp);
+        var saved = lease.Workspace.Checkpoint();
+        using var reader = new StreamReader(store.OpenRead(saved.Id, "f3.txt"));
+        Check(saved.ChangedPaths == 1 && reader.ReadToEnd() == "EDIT-3", "rolled entry discards stale creation identities");
     }
 
     private static async Task RentAfterPublishAsync(string caseDir)

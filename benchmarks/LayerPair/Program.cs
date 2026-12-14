@@ -5,8 +5,29 @@ using System.Text.Json;
 using FuFuReFS;
 using FuFuReFS.Store;
 
+string? configuredBash = Environment.GetEnvironmentVariable("PAIR_BASH");
+string bash = string.IsNullOrWhiteSpace(configuredBash) ? @"C:\Program Files\Git\bin\bash.exe" : configuredBash;
+if (args is ["shell", var cwd])
+{
+    // Independent control. Never subtract this from a measured command or warm up a paired run implicitly.
+    if (!Path.IsPathFullyQualified(bash) || !File.Exists(bash)) throw new FileNotFoundException(bash);
+    Console.WriteLine(JsonSerializer.Serialize(new { shell_ms = RunShell(bash, Path.GetFullPath(cwd), ":", 15) }));
+    return 0;
+}
+static bool Flag(string name, bool fallback = false) => Environment.GetEnvironmentVariable(name) switch
+{
+    null or "" => fallback, "0" => false, "1" => true, _ => throw new ArgumentException($"{name} must be 0 or 1")
+};
+bool probeReads = Flag("PAIR_FR1_PROBE");
+var options = new StoreOptions { CollectTimings = Flag("PAIR_TIMINGS") || probeReads };
+if (!Flag("PAIR_READ_CACHE", true)) options = options with { ReadIndexCacheEntries = 0 };
+if (args is ["fr1-reopen", var db])
+{
+    Fr1Probe.Reopen(db, options);
+    return 0;
+}
 if (args is not [var action, var parentArg, var inputArg, var selector])
-    throw new ArgumentException("LayerPair init <ReFS-parent> <inputs> <name> | workspace <ReFS-parent> <inputs> <plan.json>");
+    throw new ArgumentException("LayerPair init <ReFS-parent> <inputs> <name> | workspace <ReFS-parent> <inputs> <plan.json> | shell <cwd>");
 string parent = Path.GetFullPath(parentArg), inputs = Path.GetFullPath(inputArg);
 var volume = ReFS.Probe(parent);
 if (!Directory.Exists(parent) || !Directory.Exists(inputs) || !volume.SupportsBlockCloning ||
@@ -27,17 +48,19 @@ if (action == "init")
     string path = Path.Combine(parent, "init-" + Guid.NewGuid().ToString("N"));
     string source = Path.Combine(inputs, selector);
     long t0 = Stopwatch.GetTimestamp();
-    var store = SnapshotStore.Open(path);
+    var store = SnapshotStore.Open(path, options);
     long t1 = Stopwatch.GetTimestamp();
     var id = store.Initialize("main", source);
     long t2 = Stopwatch.GetTimestamp();
+    var phases = options.CollectTimings ? new PhaseLog() : null;
+    phases?.Collect(store, "init");
     var reopened = SnapshotStore.Open(path);
     var manifest = reopened.Manifest(reopened.Head("main"));
     var digest = Digest(reopened, id, payload: true, includeDirectories: false);
     if (reopened.Head("main") != id || digest != expected) throw new InvalidDataException("Import changed bytes");
     Console.WriteLine(JsonSerializer.Serialize(new { group = selector, bootstrap_ms = Ms(t0, t1), init_ms = Ms(t1, t2),
         operation_ms = Ms(t0, t2), files = manifest.FileCount, entries = manifest.Entries.Count, bytes = manifest.LogicalBytes,
-        digest, verified = true }, json));
+        digest, verified = true, phases }, json));
     ReFS.DeleteDirectory(path);
     return 0;
 }
@@ -47,6 +70,14 @@ var plan = File.ReadAllBytes(selector);
 if (Hex(SHA256.HashData(plan)) != "78993b6fbd60b3d7e81a2f9e0767edfdbda573c4498335cf80acee34067e2f69")
     throw new InvalidDataException("Workload plan differs from the reviewed suite");
 var jobs = JsonSerializer.Deserialize<Workload[]>(plan, json)!;
+if (Environment.GetEnvironmentVariable("PAIR_CASES") is { Length: > 0 } selected)
+{
+    if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PAIR_COMPLETED")))
+        throw new ArgumentException("Use PAIR_CASES for a diagnostic subset or PAIR_COMPLETED for full-run recovery, not both");
+    var names = selected.Split(',', StringSplitOptions.TrimEntries).ToHashSet(StringComparer.Ordinal);
+    if (!names.IsSubsetOf(jobs.Select(job => job.Case))) throw new ArgumentException("Unknown PAIR_CASES selection");
+    jobs = jobs.Where(job => names.Contains(job.Case)).ToArray();
+}
 // After a process interruption the caller may supply the already completed, verified prefix.
 if (Environment.GetEnvironmentVariable("PAIR_COMPLETED") is { Length: > 0 } prefix)
 {
@@ -54,6 +85,7 @@ if (Environment.GetEnvironmentVariable("PAIR_COMPLETED") is { Length: > 0 } pref
     foreach (var line in File.ReadLines(prefix))
     {
         var done = JsonSerializer.Deserialize<Result>(line, json)!;
+        if (skip >= jobs.Length) throw new InvalidDataException("Completed rows exceed the plan");
         var wanted = jobs[skip++];
         if (!done.ok || !done.verified || done.Case != wanted.Case || done.Size != wanted.Size ||
             done.before != wanted.Before || done.after != wanted.After)
@@ -61,36 +93,32 @@ if (Environment.GetEnvironmentVariable("PAIR_COMPLETED") is { Length: > 0 } pref
     }
     jobs = jobs[skip..];
 }
-string bash = Environment.GetEnvironmentVariable("PAIR_BASH") ?? @"C:\Program Files\Git\bin\bash.exe";
 if (!Path.IsPathFullyQualified(bash) || !File.Exists(bash)) throw new FileNotFoundException(bash);
 bool passed = true;
 foreach (var job in jobs)
 {
     string root = Directory.CreateDirectory(Path.Combine(parent, "row-" + Guid.NewGuid().ToString("N"))).FullName;
-    var output = new Result(job.Case, job.Size);
+    var output = new Result(job.Case, job.Size) { phases = options.CollectTimings ? new PhaseLog() : null };
     try
     {
         string basePath = Path.Combine(root, "db"), tree = Path.Combine(inputs, job.Input);
         var start = Stopwatch.GetTimestamp();
-        var store = SnapshotStore.Open(basePath);
+        var store = SnapshotStore.Open(basePath, options);
         var seed = store.Initialize("main", tree);
         store.CreateBranch("lane", seed);
         output.prep_ms = Since(start);
+        output.phases?.Collect(store, "prep");
         GenerationId head = seed;
         if (job.Case == "FR1")
         {
             start = Stopwatch.GetTimestamp();
-            byte[] bytes;
-            using (var file = store.OpenRead(store.Head("lane"), "d000/f001.py"))
-            {
-                using var buffer = new MemoryStream();
-                file.CopyTo(buffer);
-                bytes = buffer.ToArray();
-            }
+            var bytes = Fr1Probe.Read(store);
             output.call_ms = Since(start);
+            output.phases?.Collect(store, "read");
             if (!bytes.SequenceEqual(File.ReadAllBytes(Path.Combine(tree, "d000/f001.py"))))
                 throw new InvalidDataException("Direct file mismatch");
             output.file_sha256 = Hex(SHA256.HashData(bytes));
+            if (probeReads) output.fr1 = Fr1Probe.Run(store, output.file_sha256);
         }
         else
         {
@@ -98,6 +126,10 @@ foreach (var job in jobs)
             start = Stopwatch.GetTimestamp();
             using var ws = store.Fork("lane", work);
             output.mount_ms = Since(start);
+            output.phases?.Collect(store, "open");
+            if (options.CollectTimings)
+                output.binding_bytes = new FileInfo(Directory.EnumerateFiles(Path.Combine(basePath, "workspaces"), "*.json").Single()).Length;
+            output.exec_ms = output.commit_ms = 0;
             int cycles = job.Case == "W2" ? 20 : 1;
             for (int i = 1; i <= cycles; ++i)
             {
@@ -105,14 +137,20 @@ foreach (var job in jobs)
                 double exec = RunShell(bash, ws.Root, command, job.Budget);
                 start = Stopwatch.GetTimestamp();
                 var checkpoint = ws.Checkpoint();
+                long split = Stopwatch.GetTimestamp();
                 var published = store.Publish(ws, "lane", head);
-                var commit = Since(start);
+                long end = Stopwatch.GetTimestamp();
+                var commit = Ms(start, end);
+                output.phases?.Collect(store, "commit", i);
                 if (!published.Published || published.WorkspaceUpdateError != null || published.Head != checkpoint.Id)
                     throw new IOException("Branch publication failed");
                 head = published.Head;
+                if (i == 1 && options.CollectTimings)
+                    output.first_manifest_bytes = new FileInfo(Path.Combine(basePath, "generations", head.Value, "manifest.bin")).Length;
                 output.exec_ms += exec;
                 output.commit_ms += commit;
-                output.cycles.Add(new { cycle = i, exec_ms = exec, commit_ms = commit, checkpoint.Incremental,
+                output.cycles.Add(new { cycle = i, exec_ms = exec, commit_ms = commit,
+                    checkpoint_ms = Ms(start, split), publish_ms = Ms(split, end), checkpoint.JournalRecords, checkpoint.Incremental,
                     checkpoint.ChangedPaths, checkpoint.HashedFiles, checkpoint.ReusedHashes, checkpoint.ScannedDirectories,
                     checkpoint.FallbackReason });
             }
@@ -204,13 +242,32 @@ sealed record Result(string Case, string Size)
     public bool verified { get; set; }
     public string? reason { get; set; }
     public double prep_ms { get; set; }
-    public double mount_ms { get; set; }
-    public double exec_ms { get; set; }
-    public double commit_ms { get; set; }
-    public double unmount_ms { get; set; }
+    public double? mount_ms { get; set; }
+    public double? exec_ms { get; set; }
+    public double? commit_ms { get; set; }
+    public double? unmount_ms { get; set; }
     public double? call_ms { get; set; }
+    public long? binding_bytes { get; set; }
+    public long? first_manifest_bytes { get; set; }
     public string? before { get; set; }
     public string? after { get; set; }
     public string? file_sha256 { get; set; }
     public List<object> cycles { get; } = [];
+    public PhaseLog? phases { get; init; }
+    public Fr1Probe.Report? fr1 { get; set; }
+}
+
+// Drain after the outer stopwatch stops. No user callback or JSON encoding runs inside a Store lock.
+sealed class PhaseLog : List<object>
+{
+    public void Collect(SnapshotStore store, string operation, int? cycle = null)
+    {
+        foreach (var t in store.TakeTimings())
+            Add(new { operation, cycle, phase = t.Phase.ToString(), calls = t.Calls,
+                wall_ms = t.WallTime.TotalMilliseconds, parallel_worker_ms = t.ParallelWorkerTime.TotalMilliseconds,
+                hash_ms = t.HashTime.TotalMilliseconds, copy_ms = t.CopyTime.TotalMilliseconds,
+                hashed_bytes = t.HashedBytes, cloned_bytes = t.ClonedBytes, copied_bytes = t.CopiedBytes,
+                reference_limit_fallbacks = t.ReferenceLimitFallbacks, journal_records = t.JournalRecords,
+                fallback_count = t.FallbackCount, fallback_reason = t.LastFallbackReason });
+    }
 }

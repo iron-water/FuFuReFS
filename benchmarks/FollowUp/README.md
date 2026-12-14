@@ -1,6 +1,6 @@
 # 分代工作区定向探针
 
-已有的配对样本、测量条件与结论见[后续提案验收](../../docs/FuFuReFS-后续提案验收.md)。
+完整工作区的配对样本和测量条件见 [LayerPair](../LayerPair/README.md)。
 
 `benchmarks/FollowUp` 是独立的 .NET 8 控制台探针，只通过 `ProjectReference` 引用 `FuFuReFS.Store`
 （连带 `FuFuReFS`），没有其它依赖，也没有加入 `FuFuReFS.sln`。它复查四类后续问题：

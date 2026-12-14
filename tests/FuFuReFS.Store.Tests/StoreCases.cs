@@ -193,6 +193,20 @@ public static class StoreCases
             Check(manifest.GetEntry("link-dir") is { Kind: EntryKind.DirectoryLink or EntryKind.Junction, LinkTarget: { Length: > 0 } },
                 "directory link is recorded without following its target");
 
+        if (hasDirectoryLink)
+        {
+            using var pool = new WarmPool(store, "main", new() { Capacity = 1 });
+            pool.WarmAsync().GetAwaiter().GetResult();
+            using var lease = pool.RentAsync(Path.Combine(caseDir, "moved")).GetAwaiter().GetResult();
+            var alias = Path.Combine(lease.Destination, "link-dir", "leaf");
+            File.WriteAllText(alias, "through moved link");
+            var saved = lease.Workspace.Checkpoint();
+            using var content = new StreamReader(store.OpenRead(saved.Id, "nested/leaf"));
+            Check(lease.FromWarmPool && saved.ChangedPaths == 1 && content.ReadToEnd() == "through moved link" &&
+                File.ReadAllText(Path.Combine(source, "nested", "leaf")) == "nested payload",
+                "adopted warm fork tracks writes through the rebased absolute link");
+            lease.Workspace.Destroy();
+        }
         string hot = hasDirectoryLink ? Path.Combine("link-dir", "leaf") : "link-file";
         using (var early = store.ForkDeferred(seed, Path.Combine(caseDir, "early"), new() { InitialPaths = [hot] }))
         {

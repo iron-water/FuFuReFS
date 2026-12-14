@@ -1,6 +1,14 @@
 # 对照 LayerFS 的原生导入与工作区基准
 
-[本机结论与限制](../../docs/FuFuReFS-LayerFS-上游基准对照.md) · [27 个用例](results/2026-12-14/paired.csv) · [导入](results/2026-12-14/init.csv) · [W2 逐周期](results/2026-12-14/cycles.csv) · [校验](results/2026-12-14/checks.csv) · [被测代码摘要](results/2026-12-14/sources.csv)
+历史基线　[27 个用例](results/2026-12-14/paired.csv) · [导入](results/2026-12-14/init.csv) · [W2 逐周期](results/2026-12-14/cycles.csv) · [校验](results/2026-12-14/checks.csv) · [被测代码摘要](results/2026-12-14/sources.csv)
+
+## 2026-12-15 第二轮
+
+[完整结果](results/2026-12-15/paired.csv) · [汇总](results/2026-12-15/summary.csv) · [导入](results/2026-12-15/init.csv) · [校验](results/2026-12-15/checks.csv) · [逐次提交](results/2026-12-15/commits.csv) · [构建及回执摘要](results/2026-12-15/fingerprints.csv)
+
+单轮、默认完整分叉和同步关闭，不开预热池或 Store 分段诊断。FuFuReFS 在 27 行中有 8 行耗时更短，其中 T5 千文件差距小于 1%。26 个完整工作区的耗时比几何平均为 1.829，三组导入为 1.939。W2 的第 2–20 次提交中位数为 21.46 对 20.17 ms。T5 万文件整轮为 4,770 对 8,096 ms，其中执行命令分别占 2,808 和 6,239 ms。跨系统耗时包含进程与文件系统差异。
+
+两端使用相同固定计划。LayerFS 先在 WSL 完成全部工作区用例。Windows 工作区进程首次启动遇到空的 `PAIR_BASH`，在计时前退出，未产生任何数据。修正空值回退后完整运行 27 项，沿用已校验的独立导入回执。两次 Release 构建分别记录指纹。工作区中的 45 次检查点全部命中增量。额外的[租用与回收专项](../WorkspaceReuse/README.md)独立报告。
 
 ## 口径
 
@@ -11,6 +19,71 @@
 `layer_host.py` 校验上游 runner 摘要，在专属临时目录的副本里调整 `run_workspace_one_shot` 和 `run_repeat_cycles`。它省去沙箱建立和机器迁移，改用 `workspace mount --host`，调用者为 `bench`，加 `--json` 适配本机版本。保留原四阶段计时，`run_store_call` 保持原样。导出验证和等待主机 daemon 空闲都在计时外。每项独占新建的 Store。上游默认使用 Docker，本地变体只适用于宿主对照。
 
 `Program.cs` 直接调用当前工作树的 `FuFuReFS.Store`。双方用相同 Bash 指令，Windows 用 Git Bash，并将 `python3` 映射到本机 `python.exe`。工作区采用完整 `Fork`，提交包括 `Checkpoint`、`Publish`，关闭包括删除物化目录。W2 的 20 次更新保持工作区打开。CSV 中的 `*_total_ms` 是同一行打开、执行、提交、关闭四项之和，FR1 仅计读取。建库和分支初始化列在 `*_prep_ms`。`fufu_over_layer` 为两者总耗时相除。`fufu_hashed` 是扫描时哈希的文件数，不含暂存再校验。`fufu_incremental` 统计增量检查点次数。
+
+## 仅复算已有数据
+
+只需 Python 3.10+ 标准库，无需重建输入或启动 LayerFS。在仓库根运行以下命令。
+
+```powershell
+python -B benchmarks/LayerPair/summarize.py --from-csv benchmarks/LayerPair/results/2026-12-14 artifacts/layerpair-recalc
+```
+
+脚本从 `paired.csv`、`cycles.csv`、`init.csv` 复算，核对 27 行、W2 的 20 轮及三个导入组，拒绝拆分缺失、时长不符和非有限值。此模式只核对已有数字。验证原始调用和树摘要仍需下文的完整回执模式。
+
+| 生成文件 | 内容 |
+|---|---|
+| [lifecycle.csv](results/2026-12-14/derived/lifecycle.csv) | 逐行给出双方 `open + commit + close`、`prep + total` 和各自耗时比。FR1 的四阶段及生命周期留空，保留读取和准备成本 |
+| [summary.csv](results/2026-12-14/derived/summary.csv) | 26 个完整工作区的总耗时比、生命周期耗时比各取等权几何平均，导入三组另算。单列 FR1、W2 首提交和后 19 次中位数 |
+
+比值用原始毫秒值计算，分子均为 FuFuReFS，分母均为 LayerFS。W2 只打开和关闭一次。执行加提交的中位数先在每轮内求和。历史单轮 `lifecycle` 为 6,374.74 / 440.669464 ms，跨系统结果包含平台差异。
+
+## 采集 FuFuReFS 分段数据
+
+每次 `workspace` 调用都保留原 `commit_ms`，在 `Checkpoint` 返回时取一次时间戳，分别计算 `checkpoint_ms` 和 `publish_ms`。首提交与后续提交分开标记。要进一步采集 Store 内部数据，在需要诊断的 `init` 或 `workspace` 进程中设置 `PAIR_TIMINGS=1`。默认关闭，采集本身有开销。
+
+以下示例使用已构建的 `$dll`、ReFS 上的专属目录 `$r`、已准备的 `$r/fixtures` 及原始 `$raw/exchange/plan.json`。按用例名筛选仍验证整份计划的 SHA-256。筛选不与 `PAIR_COMPLETED` 同用。每次诊断使用独立输出目录。
+
+```powershell
+$diag = (New-Item -ItemType Directory -Path "artifacts/layerpair-diag-$([guid]::NewGuid())").FullName
+$oldCases, $oldTimings = $env:PAIR_CASES, $env:PAIR_TIMINGS
+try {
+    $env:PAIR_CASES = 'W2,FR1'
+    $env:PAIR_TIMINGS = '1'
+    dotnet $dll workspace $r "$r/fixtures" "$raw/exchange/plan.json" > "$diag/fufu.jsonl"
+    if ($LASTEXITCODE) { throw 'Workspace verification failed' }
+    dotnet $dll shell $r > "$diag/shell.json"
+    if ($LASTEXITCODE) { throw 'Shell control failed' }
+    python -B benchmarks/LayerPair/summarize.py --diagnostics $diag "$diag/results"
+} finally {
+    $env:PAIR_CASES, $env:PAIR_TIMINGS = $oldCases, $oldTimings
+}
+```
+
+`--diagnostics` 读取目录中的 `fufu.jsonl` 和 `ff-*.json` 导入回执，可单独提供任一种。它输出单侧明细，不计算双端排名。`shell` 使用同一个 Git Bash 启动函数执行空操作 `:`，结果独立保存，不从 `exec` 中扣除。
+
+| 明细 | 含义 |
+|---|---|
+| `commits.csv` | 每次提交一行。`stage` 为 `first` 或 `subsequent`，同时记录增量状态、USN 记录数和回退原因。旧回执缺失的拆分值留空 |
+| `phases.csv` | 按用例、操作和轮次列出 `Scan`、`Save`、`Apply`、`LoadIndex`、`PublishManifest`、`ValidateReadIndex`、`BindFork`。无内部采集时仅含表头 |
+| `fr1.csv` | 仅启用 FR1 专项诊断时生成。逐次列出进程、调用序号、耗时、完整加载和缓存验证次数、文件 SHA-256 |
+
+`Scan.hashed_bytes` 是扫描时实际哈希的文件内容。`Save.hashed_bytes` 是新写入暂存文件的复核量。`Apply` 单列替换前验证。`cloned_bytes`、`copied_bytes` 取自每次成功复制的回执，`reference_limit_fallbacks` 记录引用上限回退。`journal_records` 来自卷日志，包含工作区外记录。初次建库或目标身份不匹配导致的全扫也有原因记录。
+
+`wall_ms` 是阶段调用的墙钟时间之和。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。
+
+### 测量分叉与首次提交
+
+在上例中设置 `$env:PAIR_CASES = 'T4,N1,W2'` 和 `$env:PAIR_TIMINGS = '1'`。用相同输入分别运行两个构建，每个构建保留独立的 `fufu.jsonl`。T4 有千文件和万文件两行，N1 改名整个目录，W2 在同一工作区连续提交 20 次。分别比较 `mount_ms`、`mount_ms + cycles[0].commit_ms`、四阶段总和以及加上 `prep_ms` 的总和。W2 另算后 19 轮提交的中位数。
+
+`BindFork` 统计创建日志核对、目标树枚举和绑定内容编码。`Apply` 包含取得目标文件 ID 的时间，绑定刷盘和工作区构造计入 `mount_ms`。从 `commits.csv` 检查首次扫描与哈希复用数，从 `phases.csv` 分别看 `Scan`、`Save` 的哈希字节。回执里的 `binding_bytes` 和 `first_manifest_bytes` 是分叉后工作区绑定与首次提交后压缩清单的文件长度，在对应计时区间结束后采集。两项都只用于启用统计的工作区行。
+
+### 只测 FR1 的索引复用
+
+在上例的 `try` 中把 `PAIR_CASES` 设为 `FR1`，设置 `$env:PAIR_FR1_PROBE = '1'`。另设 `$env:PAIR_READ_CACHE = '0'` 或 `'1'` 做关闭与默认上限的对照。每轮使用全新进程和输出目录，测试结束还原这两个环境变量。专项诊断自动开启内部统计。建议交换两组运行顺序，分别看 `prep_ms`、`call_ms` 和两者之和。
+
+- `original` 第 1 次为原用例。在同一实例上建库并创建 `lane` 后，计时覆盖 `Head`、`OpenRead`、读完 `d000/f001.py` 和关闭流。`CreateBranch` 的索引准备计入 `prep_ms`。
+- `original` 第 2–6 次复用该实例。`reopened` 由子进程打开同一个库，分别测量新进程首读和第 2 次读。每次读取都核实文件摘要。子进程启动和 `SnapshotStore.Open` 在新进程首读计时外，系统文件缓存未清空。
+- `LoadIndex` 统计完整构建，`ValidateReadIndex` 统计候选路径表的清单链复核。若清单合法变更，可能先复核再重建。专项诊断中库一直静止。配对汇总只取原用例，额外七次调用只用于诊断。
 
 ## 在相同检出上复现一轮
 
@@ -54,7 +127,7 @@ dotnet $dll workspace $r "$r/fixtures" "$raw/exchange/plan.json" > "$raw/fufu.js
 python.exe -B benchmarks/LayerPair/summarize.py $raw "$raw/results"
 ```
 
-持有原始回执时，运行 `python.exe -B benchmarks/LayerPair/summarize.py $raw "$raw/recheck"` 即可复算。该命令只读取计时和校验记录，无需挂载或重建输入。仓库中的 CSV 可直接查阅，原始回执仅保存在采样机器上。`sources.csv` 是本轮另行记录的工作树指纹，未计入汇总脚本的四张表。
+持有原始回执时，运行 `python.exe -B benchmarks/LayerPair/summarize.py $raw "$raw/recheck"` 即可复算。该命令只读取计时和校验记录，无需挂载或重建输入。仓库中的 CSV 可直接查阅，原始回执仅保存在采样机器上。完整回执模式保留 `init.csv`、`paired.csv`、`cycles.csv`、`checks.csv`，并在同一输出目录另写派生和诊断表。`sources.csv` 是本轮另行记录的工作树指纹。
 
 新运行的 `$raw` 包含原始回执和输入包。本机这轮已保留原始 JSON、日志、上游源码压缩包与输入摘要，清除了可由脚本重建的两个大输入包。`$r`、`$linux` 是本轮专属临时目录。仅在客户端已退出、`cleanup.txt` 为 `COMPLETE`、`findmnt` 确认没有子挂载、结果保存后清除这两个专属目录。失败时先核对该轮私有 `LAYERFS_ROOT` 和 `calls.jsonl` 中的具体资源，保留失败行。`PAIR_COMPLETED` 只在意外中断后用于指定已验证且顺序一致的完整 JSONL 前缀，正常运行时保持未设置。
 

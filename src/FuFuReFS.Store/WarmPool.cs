@@ -37,6 +37,9 @@ public sealed record WarmPoolOptions
     /// <summary>Pre-build entries. When false, rents always call <see cref="SnapshotStore.Fork(string, string, CancellationToken)"/> directly.</summary>
     public bool Enabled { get; init; } = true;
 
+    /// <summary>Disable speculative builds when callers explicitly return used leases or schedule warming themselves.</summary>
+    public bool AutoRefill { get; init; } = true;
+
     /// <summary>
     /// Base directory for pool entries. Defaults to <c>&lt;store.Root&gt;.warm</c>. The pool creates one unique child
     /// directory per pool instance and only that child is reclaimed. Keep the directory on the same volume as the usual
@@ -149,7 +152,7 @@ public readonly record struct WarmPoolSnapshot(bool Enabled, string Branch, int 
 /// and do not treat a warm entry as a backup or as an immutable snapshot.</item>
 /// </list>
 /// </remarks>
-public sealed class WarmPool : IDisposable, IAsyncDisposable
+public sealed partial class WarmPool : IDisposable, IAsyncDisposable
 {
     private readonly SnapshotStore store;
     private readonly string branch;
@@ -368,7 +371,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         var workspace = store.Fork(branch, target, cancellationToken);
         Interlocked.Increment(ref coldRents);
         if (preferWarm && options.Enabled) ScheduleRefill(staleIdle);
-        return ValueTask.FromResult(new WarmLease(workspace, target, fromWarmPool: false));
+        return ValueTask.FromResult(new WarmLease(this, workspace, target, fromWarmPool: false));
     }
 
     /// <summary>
@@ -426,10 +429,11 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
 
             var path = Path.Combine(poolRoot, "entry-" + Guid.NewGuid().ToString("N"));
             DirectoryIndex index;
+            ForkBaseline? tracking;
             try
             {
                 // A pool entry has no resume record or permanent lease file. Adoption binds it under its final path.
-                index = store.PrepareFork(head, path, cancellationToken);
+                index = store.PrepareFork(head, path, cancellationToken, out tracking);
             }
             catch (OperationCanceledException)
             {
@@ -461,7 +465,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
             lock (gate)
             {
                 keep = disposed == 0 && ready.Count + advancing < options.Capacity;
-                if (keep) ready.Enqueue(new WarmEntry(path, head, index));
+                if (keep) ready.Enqueue(new WarmEntry(path, head, index, tracking));
             }
             if (!keep)
             {
@@ -511,8 +515,8 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
         {
             if (options.RebaseLinksAfterMove && entry.Index.InternalLinks != 0)
                 ReFS.RebaseLinksAfterMove(destination, entry.Path, cancellationToken);
-            var workspace = store.AdoptPrepared(branch, destination, entry.Baseline, cancellationToken);
-            return new WarmLease(workspace, destination, fromWarmPool: true);
+            var workspace = store.AdoptPrepared(branch, destination, entry.Baseline, entry.Tracking, cancellationToken);
+            return new WarmLease(this, workspace, destination, fromWarmPool: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException
             or NotSupportedException or ArgumentException or OperationCanceledException)
@@ -644,6 +648,8 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
                     // A concurrent publish and GC may have retired the earlier observation before Enter succeeded.
                     head = store.Head(branch);
                     if (head == entry.Baseline) return new(RollOutcome.Rolled, entry);
+                    if (entry.Tracking is { Reused: true } proof)
+                        proof.Complete(new(entry.Path, true, entry.Baseline, entry.Baseline, SnapshotStore.Identity(entry.Path)), cancellationToken, out _);
                     var next = store.ReadRevision(head);
                     var index = entry.Index;
                     var before = new DirectoryIndex();
@@ -687,7 +693,8 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
                     foreach (var path in before.Items.Keys) index.Set(path, null);
                     foreach (var item in after.Items.Values) index.Set(item.Path, item);
                 }
-                entry = entry with { Baseline = head };
+                // A rolled entry combines several copy runs. Its original creation proof is no longer sufficient.
+                entry = entry with { Baseline = head, Tracking = null };
             }
             catch (OperationCanceledException)
             {
@@ -736,7 +743,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
     /// </summary>
     private void ScheduleRefill(bool staleIdle)
     {
-        if (!options.Enabled || options.Capacity == 0 || Volatile.Read(ref disposed) != 0) return;
+        if (!options.AutoRefill || !options.Enabled || options.Capacity == 0 || Volatile.Read(ref disposed) != 0) return;
         if (MissingSlots() <= 0 && !staleIdle) return;
         if (Interlocked.CompareExchange(ref refilling, 1, 0) != 0) return;
         _ = Task.Run(async () =>
@@ -902,7 +909,7 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
             !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
     }
 
-    private readonly record struct WarmEntry(string Path, GenerationId Baseline, DirectoryIndex Index);
+    private readonly record struct WarmEntry(string Path, GenerationId Baseline, DirectoryIndex Index, ForkBaseline? Tracking);
 }
 
 /// <summary>
@@ -910,13 +917,15 @@ public sealed class WarmPool : IDisposable, IAsyncDisposable
 /// Disposing the lease only releases the workspace lease; the directory stays in place. Call
 /// <see cref="Workspace.Destroy"/> explicitly when the tree is no longer needed.
 /// </summary>
-public sealed class WarmLease : IDisposable, IAsyncDisposable
+public sealed partial class WarmLease : IDisposable, IAsyncDisposable
 {
     private Workspace? workspace;
 
-    internal WarmLease(Workspace workspace, string destination, bool fromWarmPool)
+    internal WarmLease(WarmPool pool, Workspace workspace, string destination, bool fromWarmPool)
     {
+        this.pool = pool;
         this.workspace = workspace;
+        initial = workspace.InitialBinding;
         Destination = destination;
         FromWarmPool = fromWarmPool;
         Base = workspace.Base;

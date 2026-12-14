@@ -10,13 +10,20 @@ string parent = args switch
 string root = Directory.CreateDirectory(Path.Combine(parent, "ff-history-" + Guid.NewGuid().ToString("N"))).FullName;
 try
 {
-    await DeferredChecks.Run(Path.Combine(root, "deferred"));
+    await ReclaimChecks.Run(Path.Combine(root, "retire"), args.Length > 0);
+    await WarmReturnChecks.Run(Path.Combine(root, "warm-return"), args.Length > 0);
+    await DeferredChecks.Run(Path.Combine(root, "deferred"), args.Length > 0);
     HistoryChecks.Run(Path.Combine(root, "history"));
     MergeChecks.Run(Path.Combine(root, "streaming"));
     MoveChecks.Run(Path.Combine(root, "moves"), args.Length > 0);
     DirectoryDeltaChecks.Run(Path.Combine(root, "directory-delta"), args.Length > 0);
     await WarmAdvanceChecks.Run(Path.Combine(root, "warm-advance"));
     StoreCases.Run(root);
+    TimingChecks.Run(Path.Combine(root, "timings"), args.Length > 0);
+    BatchCaptureChecks.Run(root, args.Length > 0);
+    CaptureFailureChecks.Run(Path.Combine(root, "capture-failures"), args.Length > 0);
+    ReadIndexChecks.Run(Path.Combine(root, "read-index"));
+    ForkBaselineChecks.Run(Path.Combine(root, "fork-baseline"), args.Length > 0);
     string Dir(string name) => Path.Combine(root, "integration-" + name);
     var store = SnapshotStore.Open(Dir("store"), new() { CompactEvery = 2, RotateAfter = 2 });
     var source = Directory.CreateDirectory(Dir("source")).FullName;
@@ -104,6 +111,10 @@ try
         Assert(warm.Ready == 1, "prepare a workspace");
         using var rented = await pool.RentAsync(Dir("rented"));
         Assert(rented.FromWarmPool && File.Exists(Path.Combine(rented.Destination, "a")), "rent prebuilt workspace");
+        File.AppendAllText(Path.Combine(rented.Destination, "a"), "warm");
+        var warmCheckpoint = rented.Workspace.Checkpoint();
+        Assert(warmCheckpoint.ChangedPaths == 1 && (args.Length == 0 || warmCheckpoint is { Incremental: true, HashedFiles: 1 }),
+            "renamed warm fork tracks the modified file");
         rented.Workspace.Destroy();
         Assert(!Directory.Exists(rented.Destination), "adopted workspace is owned");
     }

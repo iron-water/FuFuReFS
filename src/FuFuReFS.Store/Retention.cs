@@ -164,7 +164,8 @@ public sealed partial class SnapshotStore
         // Notify already-open writers before the atomic replacement. A failed replacement only causes a reload.
         Write(cut, true);
         WriteManifest(manifest, r with { Depth = 0, StorageParent = null, LogicalParents = [],
-            HistoryTruncated = true, Updates = entries, Removed = [] });
+            HistoryTruncated = true, Updates = entries, Removed = [], Fork = null,
+            RootId = r.Fork?.RootId ?? r.RootId, Cursor = r.Fork?.Cursor ?? r.Cursor });
         return new FileInfo(manifest).Length + new FileInfo(cut).Length - priorBytes;
     }
 
@@ -227,6 +228,7 @@ public sealed partial class SnapshotStore
                 Write(ExpiredPath(id), true, false);
                 total += new FileInfo(ExpiredPath(id)).Length;
             }
+            readView = null;
             lock (spareGate) spare = null;
         }
         // A budget limit or cancellation can stop the sweep at any entry. Drop retired owner manifests

@@ -4,7 +4,7 @@ Create independent, writable copies of files or directory trees. On the same Win
 
 适合需要从一份基线创建多个可写副本的构建工具、测试运行器和本地工作区管理器。它是一个 **.NET 8+** 库，不依赖 Git、外部运行时或第三方 NuGet 包，也不会创建、格式化或挂载卷。
 
-[分代工作区使用指南](docs/FuFuReFS-分代工作区.md) · [后续提案验收](docs/FuFuReFS-后续提案验收.md) · [LayerFS 2.0 上游基准对照](docs/FuFuReFS-LayerFS-上游基准对照.md) · [分代交付记录](docs/FuFuReFS-分代交付.md) · [早期 Windows / WSL2 实测](docs/FuFuReFS-开发现状.md) · [历史性能数据](benchmarks/Final/summary.csv)
+[分代工作区示例](tests/FuFuReFS.Store.Tests/Program.cs) · [LayerFS 对照](benchmarks/LayerPair/README.md) · [历史性能数据](benchmarks/Final/summary.csv)
 
 `FuFuReFS.Store` 是可选的高层程序集，提供独立工作区、增量检查点、按代恢复、分支发布、三方合并和回收。仅需文件克隆或同步时，继续只引用 `FuFuReFS`。两个项目均以 .NET 8 为目标。
 
@@ -148,7 +148,13 @@ long distinctVerified = store.Verify(id);
 
 Open the view before retiring the manifest. `OpenTree` loads and validates the entire manifest once. `GetEntry` uses the in-memory directory index. `DirectoryCount` excludes the tree root, `LinkCount` counts link entries, and `LogicalBytes` counts every regular file including duplicates. `OpenRead` opens regular files as read-only streams and rejects links. The view holds no GC lease or exclusive store lock. Retain its ID while in use. An already opened stream stays readable if its object is unlinked. `Verify` rehashes the primary objects and their active replicas, independent of the fast path for opening streams.
 
-See [large-tree measurements and LayerFS comparison](docs/FuFuReFS-scale-vs-LayerFS.md) and [the reproducible benchmark](benchmarks/Scale/README.md).
+See the [large-tree measurements](benchmarks/Scale/results/) and [reproducible benchmark](benchmarks/Scale/README.md).
+
+### Optional workspace cleanup and reuse
+
+`workspace.Destroy()` remains synchronous. With all writers stopped, `workspace.DestroyDeferred()` frees an owned path by renaming it into a private store directory. Check `Queued` and `Reason` for synchronous fallback or detachment. `await store.DrainReclaimsAsync()` returns outstanding errors. Reopening the store resumes queued work. `MaxPendingReclaims` and `MaxPendingReclaimBytes` limit admission by count and logical size. An attached directory stays with its owner.
+
+For trusted tasks that close every handle before returning a lease, set `WarmPoolOptions.AutoRefill = false` and call `lease.ReturnForReuse()` to discard local edits. A false result means the tree was discarded. Loss of journal continuity, unexpected names and unsupported changes force disposal. This optimization requires a trusted private pool and provides no security boundary. Ordinary lease disposal still leaves the workspace in place.
 
 ## Build and verify
 
