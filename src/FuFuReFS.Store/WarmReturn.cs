@@ -1,5 +1,6 @@
 namespace FuFuReFS.Store;
 
+
 public sealed partial class WarmLease
 {
     private readonly WarmPool pool;
@@ -66,6 +67,7 @@ public sealed partial class WarmPool
                 {
                     if (disposed != 0 || ready.Count + advancing >= options.Capacity) return false;
                     ready.Enqueue(result.Entry);
+                    if (result.Entry.Baseline != initial.Current) Interlocked.Increment(ref advanced);
                     retained = true;
                     return true;
                 }
@@ -96,11 +98,12 @@ public sealed partial class WarmPool
     {
         using var access = store.Enter(ct);
         if (initial.Identity is not Guid root || SnapshotStore.Identity(path) != root) return null;
-        var index = store.LoadAvailable(initial.Current);
-        var basis = store.ReadRevision(initial.Current);
+        var (basis, index) = store.AcquireIndex(initial.Current, forFork: true, ct);
         var bound = ForkBaseline.Restore(initial, basis, index, store.Options.PolicyVersion);
         if (index.PendingIds == null || bound.Cursor is not UsnCursor cursor || index.Ambiguous ||
             index.Items.Values.Any(i => i.Entry.Kind is not (EntryKind.File or EntryKind.Directory))) return null;
+        // The frozen cursor starts where this tree was verified. Later records must belong to another directory, or be
+        // content and attribute changes of an indexed file: a new, removed, renamed or linked entry is unexplained.
         var replace = new DirectoryIndex();
         using var journal = new ChangeJournal(path);
         journal.Read(cursor, (change, _) =>
@@ -133,30 +136,25 @@ public sealed partial class WarmPool
         if (replace.FileCount > 0) store.Apply(path, new(), replace, ct, privateCopy: true);
         var tracking = ForkBaseline.Begin(path, basis, index, store.Options);
         if (tracking == null) return null;
-        int count = 0;
-        var directories = new Stack<string>();
-        directories.Push("");
-        while (directories.TryPop(out string? dir))
+        // The identity vector was verified when this tree was adopted and the journal above explained every later
+        // record, so unchanged files reuse their verified identity instead of walking the tree a second time. Adoption
+        // still verifies the whole tree, including every identity, length and timestamp, before the entry is handed out.
+        foreach (var item in index.Items.Values)
         {
-            string folder = Path.Combine(path, dir);
-            ReFS.NoLinks(folder);
-            DirectoryIdentities.Visit(folder, info =>
-            {
-                string relative = Path.Combine(dir, info.Name);
-                if (info.Link || info.Id is not Guid id || !index.Items.TryGetValue(relative, out var item) || item.Path != relative ||
-                    info.Directory != (item.Entry.Kind == EntryKind.Directory)) throw new InvalidDataException("Namespace mismatch.");
-                if (replace.Items.ContainsKey(relative))
-                {
-                    if (ReFS.HashFile(Path.Combine(path, relative), ct) != item.Entry.Sha256)
-                        throw new InvalidDataException("Restored content mismatch.");
-                }
-                else if (item.Entry.FileId != id) throw new InvalidDataException("Identity mismatch.");
-                if (info.Directory) directories.Push(relative);
-                else tracking.Recycled(relative, id);
-                count++;
-            }, ct);
+            if (item.Entry.Kind != EntryKind.File || replace.Items.ContainsKey(item.Path)) continue;
+            if (item.Entry.FileId is not Guid id) return null;
+            tracking.Recycled(item.Path, id);
         }
-        if (count != index.Items.Count) return null;
+        // Restored files are new directory entries: read their identity and content back from the live tree.
+        foreach (var item in replace.Items.Values)
+        {
+            ct.ThrowIfCancellationRequested();
+            string file = Path.Combine(path, item.Path);
+            ReFS.NoLinks(file);
+            if (SnapshotStore.Identity(file) is not Guid id || id == Guid.Empty || id == root) return null;
+            if (ReFS.HashFile(file, ct) != item.Entry.Sha256) throw new InvalidDataException("Restored content mismatch.");
+            tracking.Recycled(item.Path, id);
+        }
         return new WarmEntry(path, initial.Current, index, tracking);
     }
 }

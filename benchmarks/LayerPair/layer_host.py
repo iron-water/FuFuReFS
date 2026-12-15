@@ -15,6 +15,20 @@ RUNNER = 'f432d897f0764260a70b639745c1e0ac3e8c8c6878a0fcae76500fed0fcc4c1c'
 PLAN = '78993b6fbd60b3d7e81a2f9e0767edfdbda573c4498335cf80acee34067e2f69'
 
 
+def cleanup_owned(tracker, cli, pause=time.sleep):
+    """Retry only a still-owned store during the host daemon idle window. Calls remain in the raw log."""
+    records = tracker.cleanup(cli)
+    for delay in (2, 5, 10):
+        failed = [r for r in records if not r.ok]
+        if not failed or any(r.kind != 'store' or 'InUse' not in (r.detail or '') for r in failed):
+            break
+        if set(tracker.stores) != {r.name for r in failed} or tracker.workspaces or tracker.sandboxes or tracker.databases:
+            break
+        pause(delay)
+        records = [r for r in records if r.ok] + tracker.cleanup(cli)
+    return records
+
+
 def host_runner(suite, root):
     """Adapt a private copy. Preserve the upstream timers, commands and error paths."""
     src = suite / 'shared/src/runner.py'
@@ -151,7 +165,7 @@ def main():
         if cli.pending:
             time.sleep(17)  # Host daemons may still be serving their idle window.
         for label, tracker in cli.pending:
-            recs = tracker.cleanup(cli)
+            recs = cleanup_owned(tracker, cli)
             clean.record_tracker(label, tracker, recs)
         (root / 'cleanup.txt').write_text(clean.render() + '\n')
         print(clean.render(), flush=True)

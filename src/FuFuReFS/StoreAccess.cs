@@ -24,13 +24,14 @@ public static partial class ReFS
     {
         private byte[]? buffer;
         internal Guid? DestinationId { get; set; }
+        internal bool SourceReadOnly { get; set; }
         internal CloneReport Copy(string source, string destination, TreeEntry entry, FileAttributes attributes, CancellationToken ct,
-            bool trackIdentity = false)
+            bool trackIdentity = false, FileAttributes? restore = null)
         {
             var timestamp = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc);
             var report = OperatingSystem.IsWindows()
                 ? CopyFileWindows(Native.LongPath(source), Native.LongPath(destination), entry.Length, timestamp.ToFileTimeUtc(),
-                    attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, false, null, ct, trackIdentity ? this : null)
+                    attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, false, null, ct, trackIdentity ? this : null, restore)
                 : CopyFilePortable(source, destination, timestamp, options, buffer ??= RentPortableBuffer(options), null, ct);
             if (report.CopiedBytes + report.ClonedBytes != entry.Length) throw new IOException("Unexpected snapshot length: " + entry.RelativePath);
             return report;

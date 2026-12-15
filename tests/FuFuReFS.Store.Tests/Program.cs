@@ -10,6 +10,7 @@ string parent = args switch
 string root = Directory.CreateDirectory(Path.Combine(parent, "ff-history-" + Guid.NewGuid().ToString("N"))).FullName;
 try
 {
+    ForkMetadataChecks.Run(Path.Combine(root, "fork-metadata"), args.Length > 0);
     await ReclaimChecks.Run(Path.Combine(root, "retire"), args.Length > 0);
     await WarmReturnChecks.Run(Path.Combine(root, "warm-return"), args.Length > 0);
     await DeferredChecks.Run(Path.Combine(root, "deferred"), args.Length > 0);

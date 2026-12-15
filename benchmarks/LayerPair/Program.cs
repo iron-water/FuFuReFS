@@ -1,4 +1,7 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -6,12 +9,34 @@ using FuFuReFS;
 using FuFuReFS.Store;
 
 string? configuredBash = Environment.GetEnvironmentVariable("PAIR_BASH");
-string bash = string.IsNullOrWhiteSpace(configuredBash) ? @"C:\Program Files\Git\bin\bash.exe" : configuredBash;
+string bash = ResolveBash(configuredBash, Environment.GetEnvironmentVariable("PAIR_BASH_ENTRY"));
 if (args is ["shell", var cwd])
 {
     // Independent control. Never subtract this from a measured command or warm up a paired run implicitly.
     if (!Path.IsPathFullyQualified(bash) || !File.Exists(bash)) throw new FileNotFoundException(bash);
-    Console.WriteLine(JsonSerializer.Serialize(new { shell_ms = RunShell(bash, Path.GetFullPath(cwd), ":", 15) }));
+    Console.WriteLine(JsonSerializer.Serialize(new { shell_ms = RunShell(bash, Path.GetFullPath(cwd), ":", 15).ElapsedMs }));
+    return 0;
+}
+if (args is ["shell-run", var probeCwd, var budgetArg, var probeCommand])
+{
+    // Diagnostic entry for semantic comparison and cleanup checks. Not used by the measured benchmark plan.
+    if (!Path.IsPathFullyQualified(bash) || !File.Exists(bash)) throw new FileNotFoundException(bash);
+    if (!double.TryParse(budgetArg, NumberStyles.Float, CultureInfo.InvariantCulture, out double budget) ||
+        !(budget > 0 && budget <= 600))
+        throw new ArgumentException("shell-run budget must be a positive number of seconds");
+    try
+    {
+        var run = RunShell(bash, Path.GetFullPath(probeCwd), probeCommand, budget);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, bash, shell_ms = run.ElapsedMs, stdout = run.Stdout, stderr = run.Stderr }));
+    }
+    catch (TimeoutException error)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = false, bash, error = "timeout", message = error.Message }));
+    }
+    catch (IOException error)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = false, bash, error = "exit", message = error.Message }));
+    }
     return 0;
 }
 static bool Flag(string name, bool fallback = false) => Environment.GetEnvironmentVariable(name) switch
@@ -27,7 +52,7 @@ if (args is ["fr1-reopen", var db])
     return 0;
 }
 if (args is not [var action, var parentArg, var inputArg, var selector])
-    throw new ArgumentException("LayerPair init <ReFS-parent> <inputs> <name> | workspace <ReFS-parent> <inputs> <plan.json> | shell <cwd>");
+    throw new ArgumentException("LayerPair init <ReFS-parent> <inputs> <name> | workspace <ReFS-parent> <inputs> <plan.json> | shell <cwd> | shell-run <cwd> <budget-seconds> <command>");
 string parent = Path.GetFullPath(parentArg), inputs = Path.GetFullPath(inputArg);
 var volume = ReFS.Probe(parent);
 if (!Directory.Exists(parent) || !Directory.Exists(inputs) || !volume.SupportsBlockCloning ||
@@ -134,7 +159,7 @@ foreach (var job in jobs)
             for (int i = 1; i <= cycles; ++i)
             {
                 var command = job.Case == "W2" ? job.Command.Replace("{i}", i.ToString()) : job.Command;
-                double exec = RunShell(bash, ws.Root, command, job.Budget);
+                double exec = RunShell(bash, ws.Root, command, job.Budget).ElapsedMs;
                 start = Stopwatch.GetTimestamp();
                 var checkpoint = ws.Checkpoint();
                 long split = Stopwatch.GetTimestamp();
@@ -207,13 +232,113 @@ static string Digest(SnapshotStore store, GenerationId id, bool payload, bool in
     return Hex(hash.GetHashAndReset());
 }
 
-static double RunShell(string bash, string cwd, string command, double budget)
+static string ResolveBash(string? configuredBash, string? configuredEntry)
+{
+    if (!string.IsNullOrWhiteSpace(configuredEntry))
+    {
+        if (!string.IsNullOrWhiteSpace(configuredBash))
+            throw new ArgumentException("Use PAIR_BASH or PAIR_BASH_ENTRY, not both");
+        string root = Environment.GetEnvironmentVariable("PAIR_GIT_ROOT") is { Length: > 0 } configuredRoot
+            ? configuredRoot : @"C:\Program Files\Git";
+        return configuredEntry.Trim().ToLowerInvariant() switch
+        {
+            "bin" => Path.Combine(root, "bin", "bash.exe"),
+            "usr" or "usr/bin" or @"usr\bin" => Path.Combine(root, "usr", "bin", "bash.exe"),
+            _ => throw new ArgumentException("PAIR_BASH_ENTRY must be bin or usr")
+        };
+    }
+    return string.IsNullOrWhiteSpace(configuredBash) ? @"C:\Program Files\Git\bin\bash.exe" : configuredBash;
+}
+
+// bin/bash.exe is Git's small launcher: it adds MSYSTEM, EXEPATH, PLINK_PROTOCOL and the prefixed Git PATH
+// before exec'ing the real usr/bin/bash.exe. Direct usr/bin/bash.exe saves that launcher process; apply the same
+// environment here so both entry points see identical PATH, MSYSTEM, command resolution and inherited variables.
+static void ApplyFastGitBashEnvironment(ProcessStartInfo start, string bash)
+{
+    if (!OperatingSystem.IsWindows()) return;
+    string full = Path.GetFullPath(bash);
+    string? binDir = Path.GetDirectoryName(full);
+    string? usrDir = binDir is null ? null : Path.GetDirectoryName(binDir);
+    string? root = usrDir is null ? null : Path.GetDirectoryName(usrDir);
+    if (binDir is null || usrDir is null || root is null ||
+        !string.Equals(Path.GetFileName(full), "bash.exe", StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(Path.GetFileName(binDir), "bin", StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(Path.GetFileName(usrDir), "usr", StringComparison.OrdinalIgnoreCase) ||
+        !File.Exists(Path.Combine(root, "bin", "bash.exe"))) return;
+    string msystem, prefix;
+    if (File.Exists(Path.Combine(root, "ucrt64", "bin", "git.exe"))) (msystem, prefix) = ("UCRT64", "ucrt64");
+    else if (File.Exists(Path.Combine(root, "mingw64", "bin", "git.exe"))) (msystem, prefix) = ("MINGW64", "mingw64");
+    else throw new InvalidOperationException($"Cannot infer the Git Bash environment under {root}");
+    var environment = start.Environment;
+    string inheritedPath = ReadEnvironment(environment, "PATH") ?? "";
+    string? home = ReadEnvironment(environment, "HOME");
+    if (string.IsNullOrEmpty(home)) home = ReadEnvironment(environment, "USERPROFILE");
+    if (string.IsNullOrEmpty(home)) home = (ReadEnvironment(environment, "HOMEDRIVE") ?? "") + (ReadEnvironment(environment, "HOMEPATH") ?? "");
+    string msysBin = Path.Combine(root, prefix, "bin"), usrBin = Path.Combine(root, "usr", "bin");
+    var pathEntries = new List<string> { msysBin, usrBin };
+    if (!string.IsNullOrEmpty(home))
+    {
+        home = home.TrimEnd('\\', '/');
+        pathEntries.Add(home.StartsWith('/') ? home + "/bin" : home + "\\bin");
+    }
+    if (inheritedPath.Length > 0) pathEntries.Add(inheritedPath);
+    WriteEnvironment(environment, "PATH", string.Join(';', pathEntries));
+    WriteEnvironment(environment, "MSYSTEM", msystem);
+    WriteEnvironment(environment, "EXEPATH", Path.Combine(root, "bin"));
+    WriteEnvironment(environment, "PLINK_PROTOCOL", "ssh");
+}
+
+static string? ReadEnvironment(IDictionary<string, string?> environment, string name)
+{
+    foreach (var pair in environment)
+        if (string.Equals(pair.Key, name, StringComparison.OrdinalIgnoreCase)) return pair.Value;
+    return null;
+}
+
+static void WriteEnvironment(IDictionary<string, string?> environment, string name, string value)
+{
+    foreach (var key in environment.Keys.Where(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase)).ToArray())
+        environment.Remove(key);
+    environment[name] = value;
+}
+
+static int RemainingMs(long start, double budget)
+{
+    double remaining = budget * 1000 - Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    return remaining <= 0 ? 0 : remaining >= int.MaxValue ? int.MaxValue : (int)Math.Ceiling(remaining);
+}
+
+static void StopShellProcess(Process proc, ProcessJob? job)
+{
+    if (job is not null)
+    {
+        job.Terminate();
+        if (!proc.WaitForExit(5000) && !proc.HasExited) proc.Kill(entireProcessTree: true);
+        proc.WaitForExit();
+        return;
+    }
+    if (!proc.HasExited)
+    {
+        proc.Kill(entireProcessTree: true);
+        proc.WaitForExit();
+    }
+}
+
+static void DrainShellOutput(Task[] drains)
+{
+    try { Task.WaitAll(drains, 5000); }
+    catch (AggregateException) { }
+}
+
+static ShellRun RunShell(string bash, string cwd, string command, double budget)
 {
     var start = new ProcessStartInfo(bash) { WorkingDirectory = cwd, UseShellExecute = false,
-        RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
+        StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false) };
     foreach (var key in start.Environment.Keys.Where(k => k is "BASH_ENV" or "ENV" or "CDPATH" || k.StartsWith("BASH_FUNC_", StringComparison.Ordinal)).ToArray())
         start.Environment.Remove(key);
     start.Environment["MSYS2_ARG_CONV_EXCL"] = "*";
+    ApplyFastGitBashEnvironment(start, bash);
     start.ArgumentList.Add("--noprofile");
     start.ArgumentList.Add("--norc");
     start.ArgumentList.Add("-c");
@@ -221,19 +346,30 @@ static double RunShell(string bash, string cwd, string command, double budget)
     start.ArgumentList.Add("export PATH=/usr/bin:$PATH; python3() { python.exe \"$@\"; }; " + command);
     long t = Stopwatch.GetTimestamp();
     using var proc = Process.Start(start)!;
+    using var job = ProcessJob.TryAttach(proc);
     var stdout = proc.StandardOutput.ReadToEndAsync();
     var stderr = proc.StandardError.ReadToEndAsync();
-    if (!proc.WaitForExit(checked((int)(budget * 1000))))
+    Task[] drains = [stdout, stderr];
+    if (!proc.WaitForExit(RemainingMs(t, budget)))
     {
-        proc.Kill(entireProcessTree: true);
-        proc.WaitForExit();
+        StopShellProcess(proc, job);
+        DrainShellOutput(drains);
         throw new TimeoutException("Bash workload exceeded its budget");
     }
-    Task.WaitAll(stdout, stderr);
+    // A background descendant can keep stdout/stderr open after bash exits. Hold the same budget for drains.
+    if (!Task.WaitAll(drains, RemainingMs(t, budget)))
+    {
+        StopShellProcess(proc, job);
+        DrainShellOutput(drains);
+        throw new TimeoutException("Bash workload exceeded its budget");
+    }
     var elapsed = Since(t);
     if (proc.ExitCode != 0) throw new IOException($"Bash exited {proc.ExitCode}: {stderr.Result}");
-    return elapsed;
+    job?.Terminate();
+    return new ShellRun(elapsed, stdout.Result, stderr.Result);
 }
+
+sealed record ShellRun(double ElapsedMs, string Stdout, string Stderr);
 
 record Workload(string Suite, string Case, string Size, string Input, string Command, double Budget, string Before, string After);
 sealed record Result(string Case, string Size)
@@ -255,6 +391,97 @@ sealed record Result(string Case, string Size)
     public List<object> cycles { get; } = [];
     public PhaseLog? phases { get; init; }
     public Fr1Probe.Report? fr1 { get; set; }
+}
+
+// A job object makes cleanup of grandchildren independent of their momentary parent and kills pipe holders on close.
+sealed class ProcessJob : IDisposable
+{
+    const uint ExtendedLimitInformationClass = 9;
+    const uint KillOnJobClose = 0x2000;
+    IntPtr handle;
+
+    ProcessJob(IntPtr handle) => this.handle = handle;
+
+    public static ProcessJob? TryAttach(Process process)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        IntPtr handle = CreateJobObjectW(IntPtr.Zero, null);
+        if (handle == IntPtr.Zero) return null;
+        var limits = new JobObjectExtendedLimitInformation();
+        limits.BasicLimitInformation.LimitFlags = KillOnJobClose;
+        if (!SetInformationJobObject(handle, ExtendedLimitInformationClass, ref limits,
+                (uint)Marshal.SizeOf<JobObjectExtendedLimitInformation>()))
+        {
+            CloseHandle(handle);
+            return null;
+        }
+        try
+        {
+            if (!AssignProcessToJobObject(handle, process.Handle))
+            {
+                CloseHandle(handle);
+                return null;
+            }
+        }
+        catch (InvalidOperationException) { CloseHandle(handle); return null; }
+        catch (Win32Exception) { CloseHandle(handle); return null; }
+        return new ProcessJob(handle);
+    }
+
+    public void Terminate()
+    {
+        if (handle != IntPtr.Zero) TerminateJobObject(handle, 1);
+    }
+
+    public void Dispose()
+    {
+        IntPtr h = Interlocked.Exchange(ref handle, IntPtr.Zero);
+        if (h != IntPtr.Zero) CloseHandle(h);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JobObjectBasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoCounters
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JobObjectExtendedLimitInformation
+    {
+        public JobObjectBasicLimitInformation BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateJobObjectW(IntPtr attributes, string? name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(IntPtr job, uint infoClass, ref JobObjectExtendedLimitInformation info, uint length);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
 }
 
 // Drain after the outer stopwatch stops. No user callback or JSON encoding runs inside a Store lock.

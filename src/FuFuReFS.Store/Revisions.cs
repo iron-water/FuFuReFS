@@ -247,6 +247,9 @@ public sealed partial class SnapshotStore
             return revision;
         }, ct) ?? throw new InvalidOperationException("Checkpoint did not produce a manifest.");
 
+    private static int HashBufferSize(long length) => OperatingSystem.IsWindows() && length >= 8L * 1024 * 1024
+        ? 1024 * 1024 : 128 * 1024;
+
     private static void SaveFile(string root, string destination, Item item, ReFS.ManifestCopyWorker copier,
         FileMeter? meter, CancellationToken ct)
     {
@@ -265,7 +268,9 @@ public sealed partial class SnapshotStore
         if (handle != null) Native.SeekBegin(handle, 0);
         using var data = handle == null ? new FileStream(dest, FileMode.Open, FileAccess.Read, FileShare.Read, 1)
             : new FileStream(handle, FileAccess.Read, 1);
-        string digest = ReFS.HashFile(data, ct, out long bytes);
+        // Larger reads amortize the cost of walking newly cloned extents. Keep small and portable copies lean.
+        int bufferBytes = HashBufferSize(report.ClonedBytes);
+        string digest = ReFS.HashFile(data, ct, out long bytes, bufferBytes);
         meter?.Hashed(hashStart, bytes);
         if (bytes != item.Entry.Length || digest != item.Entry.Sha256)
             throw new IOException("File changed during checkpoint: " + item.Path);

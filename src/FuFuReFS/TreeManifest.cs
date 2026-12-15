@@ -182,11 +182,12 @@ public static partial class ReFS
         return HashFile(file, ct, out bytesRead);
     }
 
-    internal static string HashFile(FileStream file, CancellationToken ct, out long bytesRead)
+    internal static string HashFile(FileStream file, CancellationToken ct, out long bytesRead, int bufferBytes = 128 * 1024)
     {
         bytesRead = 0;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
+        ct.ThrowIfCancellationRequested();
+        var buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
         try
         {
             int n;

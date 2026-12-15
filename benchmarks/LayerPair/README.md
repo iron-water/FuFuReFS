@@ -2,6 +2,8 @@
 
 历史基线　[27 个用例](results/2026-12-14/paired.csv) · [导入](results/2026-12-14/init.csv) · [W2 逐周期](results/2026-12-14/cycles.csv) · [校验](results/2026-12-14/checks.csv) · [被测代码摘要](results/2026-12-14/sources.csv)
 
+[后续调优与最终双端对照](results/2026-12-15-next/README.md)
+
 ## 2026-12-15 第二轮
 
 [完整结果](results/2026-12-15/paired.csv) · [汇总](results/2026-12-15/summary.csv) · [导入](results/2026-12-15/init.csv) · [校验](results/2026-12-15/checks.csv) · [逐次提交](results/2026-12-15/commits.csv) · [构建及回执摘要](results/2026-12-15/fingerprints.csv)

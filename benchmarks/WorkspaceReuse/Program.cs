@@ -4,6 +4,9 @@ using System.Diagnostics;
 using System.Globalization;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+// Multi-tenant amortization matrix. Everything else in this file stays the single-round probe.
+if (args.Length > 0 && args[0] == "--repeat")
+    return await WorkspaceReuse.Repeat.RunAsync(args[1..]);
 string parent = Path.GetFullPath(args.Single());
 if (!ReFS.Probe(parent).SupportsBlockCloning) throw new ArgumentException("Supply a ReFS parent");
 string root = Directory.CreateDirectory(Path.Combine(parent, "reuse-" + Guid.NewGuid().ToString("N"))).FullName;
@@ -85,3 +88,4 @@ try
     }
 }
 finally { ReFS.DeleteDirectory(root); }
+return 0;

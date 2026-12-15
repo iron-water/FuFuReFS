@@ -22,6 +22,8 @@ internal static class TimingChecks
         Check(init[StorePhase.PublishManifest].Calls == 1 && store.TakeTimings().Count == 0, "drain once");
         using var ws = store.Fork("main", Path.Combine(root, "work"));
         var fork = store.TakeTimings().ToDictionary(t => t.Phase);
+        Check(fork[StorePhase.ReserveCopies].Calls == 1 && fork[StorePhase.CopyFiles].Calls == 1 &&
+            fork[StorePhase.CopyFiles].WallTime <= fork[StorePhase.Apply].WallTime, "nested fork measurements");
         foreach (var phase in new[] { init[StorePhase.Save], fork[StorePhase.Apply] })
         {
             Check(phase.ClonedBytes == (native ? block : 0) && phase.CopiedBytes == (native ? 10 : block + 10),

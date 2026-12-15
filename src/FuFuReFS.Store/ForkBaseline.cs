@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -9,7 +9,9 @@ internal sealed record ForkTracking(Guid RootId, UsnCursor? Cursor, byte[]? Pare
 
 internal sealed class ForkBaseline
 {
-    private readonly ConcurrentDictionary<string, Guid> created = new(ReFS.PathComparer);
+    // Immutable slot map is safe for concurrent reads. Each copy owns exactly one element.
+    private readonly Dictionary<string, int> slots;
+    private readonly Guid[] created;
     private readonly UsnCursor start;
     private readonly Guid rootId;
     private bool invalidSource;
@@ -24,8 +26,14 @@ internal sealed class ForkBaseline
     internal Revision Basis { get; }
     internal DirectoryIndex Index { get; }
 
-    private ForkBaseline(Revision basis, DirectoryIndex index, Guid rootId, UsnCursor start) =>
+    private ForkBaseline(Revision basis, DirectoryIndex index, Guid rootId, UsnCursor start)
+    {
         (Basis, Index, this.rootId, this.start) = (basis, index, rootId, start);
+        var entries = index.Tree().Entries;
+        slots = new(entries.Count, ReFS.PathComparer);
+        created = new Guid[entries.Count];
+        for (int i = 0; i < entries.Count; i++) slots.Add(entries[i].RelativePath, i);
+    }
 
     internal static ForkBaseline? Begin(string root, Revision basis, DirectoryIndex index, StoreOptions options)
     {
@@ -38,24 +46,60 @@ internal sealed class ForkBaseline
         catch (Exception e) when (ReFS.JournalUnavailable(e)) { return null; }
     }
 
-    // The store's read-only, verified payloads are the only sources eligible for hash reuse.
-    internal void CheckSource(FileInfo source)
+    // Read metadata on the same opened handle that supplied the bytes. Writable payloads force a full scan.
+    internal void Copied(string path, Guid? id, bool readOnly = true)
     {
-        if (!source.IsReadOnly) invalidSource = true;
+        if (!readOnly) invalidSource = true;
+        created[slots[path]] = id ?? Guid.Empty;
     }
 
-    // Bind to the exclusive CreateNew handle. An enumeration alone cannot distinguish same-name replacements.
-    internal void Copied(string path, Guid? id) => created[path] = id ?? Guid.Empty;
+    // Carry the original journal horizon across a trusted private roll-forward. Recheck retained files
+    // over the entire interval and explicitly verify replacement bytes before trusting their new IDs.
+    internal ForkBaseline Advance(string path, Revision next, DirectoryIndex replaced, CancellationToken ct)
+    {
+        if (Native.FileIdentity(path) != rootId || next.PolicyVersion != Basis.PolicyVersion)
+            throw new InvalidDataException("Pool identity or policy changed during advance.");
+        using var journal = new ChangeJournal(path);
+        var result = new ForkBaseline(next, Index, rootId, journal.Cursor) { Reused = true };
+        var retained = new HashSet<Guid>();
+        foreach (var item in Index.Items.Values)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (item.Entry.Kind != EntryKind.File) continue;
+            if (replaced.Items.ContainsKey(item.Path))
+            {
+                string file = Path.Combine(path, item.Path);
+                ReFS.NoLinks(file);
+                using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+                if (Native.TryFileIdentity(input.SafeFileHandle) is not Guid id ||
+                    ReFS.HashFile(input, ct, out _) != item.Entry.Sha256)
+                    throw new InvalidDataException("Invalid replacement during advance.");
+                result.Recycled(item.Path, id);
+            }
+            else
+            {
+                var id = created[slots[item.Path]];
+                if (id == Guid.Empty || !retained.Add(id)) throw new InvalidDataException("Invalid retained identity.");
+                result.Recycled(item.Path, id);
+            }
+        }
+        journal.Read(start, (change, _) =>
+        {
+            if (retained.Contains(change.FileId)) throw new InvalidDataException("Retained file changed during advance.");
+        }, ct);
+        return result;
+    }
 
     internal string Complete(Binding state, CancellationToken ct, out int records)
     {
-        if (invalidSource || state.Current != Basis.Id || state.Identity != rootId || created.Count != Index.FileCount)
+        if (invalidSource || state.Current != Basis.Id || state.Identity != rootId || slots.Count != Index.Items.Count)
             throw new InvalidDataException("Fork identity or selection changed.");
         // Freeze the high-water mark BEFORE checking the tree. Every later write remains visible to Scan.
         using var journal = new ChangeJournal(state.Root);
         const uint create = 0x100, close = 0x80000000, basicInfo = 0x8000, data = 0x7;
         var closed = new HashSet<Guid>(Index.FileCount);
-        var files = new HashSet<Guid>(created.Values);
+        var files = new HashSet<Guid>(Index.FileCount);
+        foreach (var value in created) if (value != Guid.Empty) files.Add(value);
         if (files.Count != Index.FileCount || files.Contains(Guid.Empty)) throw new InvalidDataException("Missing or ambiguous copy identity.");
         records = journal.Read(start, (change, _) =>
         {
@@ -74,7 +118,8 @@ internal sealed class ForkBaseline
         }, ct);
         if (!Reused && closed.Count != files.Count) throw new InvalidDataException("Incomplete copy journal.");
 
-        var ids = new Dictionary<string, Guid>(Index.Items.Count, ReFS.PathComparer);
+        var ids = new Guid[slots.Count];
+        int visited = 0;
         var directories = new Stack<string>();
         directories.Push("");
         while (directories.TryPop(out var dir))
@@ -84,17 +129,19 @@ internal sealed class ForkBaseline
             DirectoryIdentities.Visit(folder, info =>
             {
                 string path = Path.Combine(dir, info.Name);
-                if (info.Id is not Guid id || id == Guid.Empty || id == rootId || !ids.TryAdd(path, id) ||
-                    !Index.Items.TryGetValue(path, out var item) || item.Path != path || !Matches(path, item, info, id))
-                    throw new InvalidDataException("Fork entry changed: " + path);
+                if (info.Id is not Guid id || id == Guid.Empty || id == rootId || !slots.TryGetValue(path, out int slot) ||
+                    ids[slot] != Guid.Empty || !Index.Items.TryGetValue(path, out var item) || item.Path != path ||
+                    !Matches(path, item, info, id, slot)) throw new InvalidDataException("Fork entry changed: " + path);
+                ids[slot] = id;
+                visited++;
                 if (info.Directory) directories.Push(path);
             }, ct);
         }
-        if (ids.Count != Index.Items.Count || Native.FileIdentity(state.Root) != rootId)
+        if (visited != Index.Items.Count || Native.FileIdentity(state.Root) != rootId)
             throw new InvalidDataException("Fork tree changed during delivery.");
 
         // The checksummed, temporary binding is consumed by the first successful checkpoint. No sidecar to orphan.
-        using var stream = new MemoryStream(checked(256 + 16 * ids.Count));
+        using var stream = new MemoryStream(checked(256 + 16 * ids.Length));
         using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
         writer.Write(state.Current.Key);
         writer.Write(rootId.ToByteArray());
@@ -102,16 +149,13 @@ internal sealed class ForkBaseline
         writer.Write(journal.Cursor.VolumeId);
         writer.Write(journal.Cursor.JournalId);
         writer.Write(journal.Cursor.NextUsn);
-        Span<byte> bytes = stackalloc byte[16];
-        foreach (var entry in Index.Tree().Entries)
-        {
-            ids[entry.RelativePath].TryWriteBytes(bytes);
-            writer.Write(bytes);
-        }
+        // Windows GUID layout equals Guid.TryWriteBytes on little-endian systems.
+        if (BitConverter.IsLittleEndian) writer.Write(MemoryMarshal.AsBytes(ids.AsSpan()));
+        else foreach (var id in ids) writer.Write(id.ToByteArray());
         var body = stream.GetBuffer().AsSpan(0, checked((int)stream.Length));
         return Convert.ToHexString(SHA256.HashData(body)) + Convert.ToBase64String(body);
 
-        bool Matches(string path, Item item, DirectoryIdentities.Entry info, Guid id)
+        bool Matches(string path, Item item, DirectoryIdentities.Entry info, Guid id, int slot)
         {
             var entry = item.Entry;
             if (info.Link) return ReFS.CaptureLink(state.Root, path, info.Attributes.HasFlag(FileAttributes.Directory), null) ==
@@ -119,7 +163,7 @@ internal sealed class ForkBaseline
             const FileAttributes flags = FileAttributes.Archive | FileAttributes.System | FileAttributes.Hidden | FileAttributes.ReadOnly;
             if ((info.Attributes & flags) != (item.Attributes & flags)) return false;
             if (info.Directory) return entry.Kind == EntryKind.Directory;
-            return entry.Kind == EntryKind.File && created.TryGetValue(path, out var copied) && copied == id &&
+            return entry.Kind == EntryKind.File && created[slot] == id &&
                 entry.Length == info.Length && entry.LastWriteUtcTicks == info.UtcTicks;
         }
     }

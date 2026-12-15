@@ -227,7 +227,7 @@ public sealed partial class SnapshotStore
             using var input = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
             if (file.Info.Id is Guid expected && Native.TryFileIdentity(input.SafeFileHandle) != expected)
                 throw new IOException("Source replaced during scan: " + file.Path);
-            string digest = ReFS.HashFile(input, ct, out long bytes);
+            string digest = ReFS.HashFile(input, ct, out long bytes, HashBufferSize(file.Info.Length));
             worker?.Hashed(start, bytes);
             if (bytes != file.Info.Length) throw new IOException("Source length changed during scan: " + file.Path);
             return (digest, OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(input.SafeFileHandle));

@@ -1,0 +1,2 @@
+generation,entries,chain,chain_bytes,tip_bytes,chain_ms,export_ms,encode_ms,write_ms,marginal_ms,build_ms,verify_ms,sidecar_bytes,root_bytes,pages,space_ratio,verified
+c287df8da53c4b3babf94c400e1738a8,1103,3,62055,679,176.4141,76.6121,32.3679,3.304,35.6719,288.6981,85.673,62670,5728,102,1.0099,True

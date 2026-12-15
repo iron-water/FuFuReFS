@@ -648,8 +648,8 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     // A concurrent publish and GC may have retired the earlier observation before Enter succeeded.
                     head = store.Head(branch);
                     if (head == entry.Baseline) return new(RollOutcome.Rolled, entry);
-                    if (entry.Tracking is { Reused: true } proof)
-                        proof.Complete(new(entry.Path, true, entry.Baseline, entry.Baseline, SnapshotStore.Identity(entry.Path)), cancellationToken, out _);
+                    var proof = entry.Tracking is { Reused: true } recycled ? recycled : null;
+                    proof?.Complete(new(entry.Path, true, entry.Baseline, entry.Baseline, SnapshotStore.Identity(entry.Path)), cancellationToken, out _);
                     var next = store.ReadRevision(head);
                     var index = entry.Index;
                     var before = new DirectoryIndex();
@@ -692,9 +692,10 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     store.Apply(entry.Path, before, after, cancellationToken, privateCopy: true);
                     foreach (var path in before.Items.Keys) index.Set(path, null);
                     foreach (var item in after.Items.Values) index.Set(item.Path, item);
+                    // A fresh creation proof cannot cover multiple copy runs. Returned leases have a
+                    // verified identity vector and can carry it across a small, checked update.
+                    entry = entry with { Baseline = head, Tracking = proof?.Advance(entry.Path, next, after, cancellationToken) };
                 }
-                // A rolled entry combines several copy runs. Its original creation proof is no longer sufficient.
-                entry = entry with { Baseline = head, Tracking = null };
             }
             catch (OperationCanceledException)
             {

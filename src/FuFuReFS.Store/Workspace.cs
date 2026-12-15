@@ -164,23 +164,24 @@ public sealed partial class SnapshotStore
         var copies = add.Where(i => i.Owner.HasValue).ToArray();
         var options = FileOptions;
         uint cluster = copies.Length == 0 ? 0 : ReFS.ClusterForTree(Root, root, options.Mode);
-        reservations ??= ReserveCopies(copies, cluster, ct);
-        var sources = new Dictionary<string, string>(copies.Length, ReFS.PathComparer);
-        foreach (var item in copies)
+        using (Measure(StorePhase.ReserveCopies)) reservations ??= ReserveCopies(copies, cluster, ct);
+        // Fresh forks can check each source in the copy worker. Restore must preflight before touching live data.
+        bool streaming = before.Items.Count == 0 && OperatingSystem.IsWindows();
+        string Resolve(Item item) => reservations.TryGetValue(item.Path, out var reserved) ? reserved : Source(item);
+        if (!streaming)
         {
-            ct.ThrowIfCancellationRequested();
-            string source = reservations.TryGetValue(item.Path, out var reserved) ? reserved : Source(item);
-            ReFS.NoLinks(source);
-            var sourceInfo = new FileInfo(source);
-            if (sourceInfo.Length != item.Entry.Length) throw new InvalidDataException("Invalid source: " + item.Path);
-            tracking?.CheckSource(sourceInfo);
-            sources.Add(item.Path, source);
+            using var preflight = Measure(StorePhase.Preflight);
+            foreach (var item in copies)
+            {
+                ct.ThrowIfCancellationRequested();
+                string source = Resolve(item);
+                ReFS.NoLinks(source);
+                var sourceInfo = new FileInfo(source);
+                if (sourceInfo.Length != item.Entry.Length) throw new InvalidDataException("Invalid source: " + item.Path);
+                if (!privateCopy && remove.Length > 0 && (meter?.Hash(source, ct) ?? ReFS.HashFile(source, ct)) != item.Entry.Sha256)
+                    throw new InvalidDataException("Corrupt generation file: " + item.Path);
+            }
         }
-        // Validate every replacement before deleting any live content. A fork has no prior work at risk.
-        if (!privateCopy && remove.Length > 0)
-            foreach (var file in copies)
-                if ((meter?.Hash(sources[file.Path], ct) ?? ReFS.HashFile(sources[file.Path], ct)) != file.Entry.Sha256)
-                    throw new InvalidDataException("Corrupt generation file: " + file.Path);
         // Live workspaces need preflight validation before any deletion. A failed private warm copy is discarded.
         if (!privateCopy) foreach (var old in remove) VerifyLive(root, old, ct, meter);
         foreach (var old in remove.OrderByDescending(i => i.Path.Length))
@@ -201,25 +202,35 @@ public sealed partial class SnapshotStore
             if (before.Items.TryGetValue(item.Path, out var old) && old.Entry.Kind == EntryKind.Directory && old.Path == item.Path) continue;
             Native.NewDirectory(full);
         }
-        Parallel.ForEach(copies,
-            new ParallelOptions { MaxDegreeOfParallelism = Options.CloneOptions.MaxParallelism, CancellationToken = ct },
-            () => (Copier: new ReFS.ManifestCopyWorker(cluster, options), Meter: meter == null ? null : new FileMeter()),
-            (i, _, worker) =>
-            {
-                string file = Path.Combine(root, i.Path);
-                ReFS.NoLinks(Path.GetDirectoryName(file)!);
-                long start = worker.Meter == null ? 0 : Stopwatch.GetTimestamp();
-                var report = worker.Copier.Copy(sources[i.Path], file, i.Entry, i.Attributes, ct, tracking != null);
-                tracking?.Copied(i.Path, worker.Copier.DestinationId);
-                worker.Meter?.Copied(start, report);
-                if (OperatingSystem.IsWindows()) File.SetAttributes(file, i.Attributes & PortableFlags);
-                else if (i.Entry.Mode is { } mode) File.SetUnixFileMode(file, mode);
-                return worker;
-            }, worker =>
-            {
-                worker.Copier.Dispose();
-                meter?.AddWorker(worker.Meter!);
-            });
+        try
+        {
+            using var copyPhase = Measure(StorePhase.CopyFiles);
+            Parallel.ForEach(copies,
+                new ParallelOptions { MaxDegreeOfParallelism = Options.CloneOptions.MaxParallelism, CancellationToken = ct },
+                () => (Copier: new ReFS.ManifestCopyWorker(cluster, options), Meter: meter == null ? null : new FileMeter()),
+                (i, _, worker) =>
+                {
+                    string source = Resolve(i);
+                    ReFS.NoLinks(source);
+                    string file = Path.Combine(root, i.Path);
+                    ReFS.NoLinks(Path.GetDirectoryName(file)!);
+                    long start = worker.Meter == null ? 0 : Stopwatch.GetTimestamp();
+                    var report = worker.Copier.Copy(source, file, i.Entry, i.Attributes, ct, tracking != null,
+                        i.Attributes & PortableFlags);
+                    tracking?.Copied(i.Path, worker.Copier.DestinationId, worker.Copier.SourceReadOnly);
+                    worker.Meter?.Copied(start, report);
+                    if (!OperatingSystem.IsWindows() && i.Entry.Mode is { } mode) File.SetUnixFileMode(file, mode);
+                    return worker;
+                }, worker =>
+                {
+                    worker.Copier.Dispose();
+                    meter?.AddWorker(worker.Meter!);
+                });
+        }
+        catch (AggregateException e) when (streaming && e.InnerExceptions.Count == 1)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(e.InnerExceptions[0]);
+        }
         foreach (var i in add.Where(i => i.Entry.Kind is not (EntryKind.File or EntryKind.Directory)))
         {
             ct.ThrowIfCancellationRequested();

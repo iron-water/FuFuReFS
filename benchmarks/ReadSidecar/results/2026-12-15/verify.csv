@@ -1,0 +1,20 @@
+check,status,rejected,v2_result,rebuilt,notes
+baseline,ok,False,ok,n/a,content=beta-0; scan=ok:6; case_insensitive_lookup=ok; fileid_omitted=true
+missing,missing,True,ok,n/a,no index file; reader falls back to v2
+truncate_root,truncated,True,ok,ok,length=20
+truncate_pages,truncated,True,ok,ok,removed 6 of 711 bytes
+root_flip,root_digest,True,ok,ok,one bit inside the root body
+page_flip,page_digest,True,ok,ok,untouched_page_lookup=ok; scan=page_digest; reader discards the whole file on any page failure
+policy_forge,policy_version,True,ok,ok,index built for policy 9; reader with the matching policy= ok
+case_forge,case_rule,True,ok,ok,flipped the case-rule byte
+platform_forge,platform,True,ok,ok,flipped the platform byte
+storeformat_forge,store_format,True,ok,ok,claims a v1 store format
+generation_forge,generation,True,ok,ok,file named for gen0 but header bound to gen1
+ancestor_flip,chain_mismatch,True,InvalidDataException,n/a,one bit in the storage parent manifest; v2 rejects the same file
+tip_flip,chain_mismatch,True,InvalidDataException,n/a,one bit in the tip manifest
+ancestor_missing,chain_missing,True,FileNotFoundException,n/a,parent manifest deleted while its data directory remains
+gc_expire,reclaimed,True,InvalidOperationException,n/a,gen0_files=4->3; gen1_status=ok; gen1_v2=ok; gen1_content=beta-0
+gc_currentonly,chain_mismatch,True,ok,ok,gen0_status=chain_missing; rewritten tip manifest; v2_after_rebuild=ok; content=beta-0
+selfconsistent_forge,ok,False,ok,n/a,forged_length=13; v2_length=6; re-signed with the real chain digests
+missing_parent,missing_parent,True,ok,n/a,directory entry a removed; scan=missing_parent; plain_find=ok; verified_find=not_found
+new_generation,missing,True,ok,ok,gen1_after_publish=ok; gen1_v2=ok; old_content=beta-0; new_content=top-2; rebuilt_new=ok

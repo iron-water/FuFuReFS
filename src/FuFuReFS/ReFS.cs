@@ -554,10 +554,15 @@ public static partial class ReFS
 
     private static CloneReport CopyFileWindows(string longSrc, string longDest, long hintSize, long fileTimeUtc,
         bool isSparse, uint cluster, CloneOptions options, ref byte[]? buffer, bool verifyExactSize, Meter? meter, CancellationToken ct,
-        ManifestCopyWorker? track = null)
+        ManifestCopyWorker? track = null, FileAttributes? restore = null)
     {
         ct.ThrowIfCancellationRequested();
         using var input = Native.OpenRead(longSrc);
+        if (restore != null)
+        {
+            if (Native.GetFileSize(input) != hintSize) throw new InvalidDataException("Invalid source length: " + longSrc);
+            if (track != null) track.SourceReadOnly = File.GetAttributes(input).HasFlag(FileAttributes.ReadOnly);
+        }
         SafeFileHandle output;
         using (meter?.Time(Phase.Creation)) output = Native.CreateNewWrite(longDest);
         try
@@ -566,7 +571,7 @@ public static partial class ReFS
             {
                 if (track != null) track.DestinationId = Native.TryFileIdentity(output);
                 return CopyContentsWindows(input, output, hintSize, fileTimeUtc, isSparse, cluster, options, ref buffer,
-                    verifyExactSize, meter, ct);
+                    verifyExactSize, meter, ct, restore: restore);
             }
         }
         catch
@@ -578,12 +583,13 @@ public static partial class ReFS
 
     private static CloneReport CopyContentsWindows(SafeFileHandle input, SafeFileHandle output, long hintSize, long fileTimeUtc,
         bool isSparse, uint cluster, CloneOptions options, ref byte[]? buffer, bool verifyExactSize, Meter? meter, CancellationToken ct,
-        TreeEntry? captured = null)
+        TreeEntry? captured = null, FileAttributes? restore = null)
     {
         long cloneThreshold = cluster == 0 ? long.MaxValue : Math.Max((long)cluster, options.SmallFileBytes);
         long size = hintSize;
         long cloned = 0, limit = 0;
-        if (verifyExactSize || hintSize >= cloneThreshold || hintSize >= LargeCopyPreallocThreshold)
+        // Manifest restores checked the length on this same handle before creating the destination.
+        if (restore == null && (verifyExactSize || hintSize >= cloneThreshold || hintSize >= LargeCopyPreallocThreshold))
             size = Native.GetFileSize(input);
         if (captured != null && size != captured.Length)
             throw new IOException("Source length changed during checkpoint: " + captured.RelativePath);
@@ -591,7 +597,7 @@ public static partial class ReFS
         if (size == 0)
         {
             if (options.PreserveTimestamps)
-                using (meter?.Time(Phase.Timestamps)) Native.SetLastWriteTime(output, fileTimeUtc);
+                using (meter?.Time(Phase.Timestamps)) Native.SetLastWriteTime(output, fileTimeUtc, restore);
             return new(1, 0, 0, 0, 0, 0);
         }
 
@@ -678,7 +684,7 @@ public static partial class ReFS
         }
 
         if (options.PreserveTimestamps)
-            using (meter?.Time(Phase.Timestamps)) Native.SetLastWriteTime(output, fileTimeUtc);
+            using (meter?.Time(Phase.Timestamps)) Native.SetLastWriteTime(output, fileTimeUtc, restore);
         return new(1, 0, 0, cloned, size - cloned, limit);
     }
 

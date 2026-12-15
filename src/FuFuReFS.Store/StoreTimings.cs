@@ -2,8 +2,9 @@ using System.Diagnostics;
 
 namespace FuFuReFS.Store;
 
-/// <summary>Save covers staging file data. PublishManifest covers writing the manifest and making the generation visible.</summary>
-public enum StorePhase { Scan, Save, Apply, LoadIndex, PublishManifest, ValidateReadIndex, BindFork }
+/// <summary>Save covers staging file data. PublishManifest covers manifest publication.
+/// ReserveCopies, Preflight and CopyFiles are nested within Apply. Do not sum their wall times with Apply.</summary>
+public enum StorePhase { Scan, Save, Apply, LoadIndex, PublishManifest, ValidateReadIndex, BindFork, ReserveCopies, Preflight, CopyFiles }
 
 /// <summary>Totals for one phase. WallTime sums elapsed time per call. ParallelWorkerTime sums elapsed time
 /// across parallel file workers, including I/O waits. HashTime and CopyTime are subsets, not extra wall time.
