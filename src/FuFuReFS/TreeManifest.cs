@@ -69,7 +69,14 @@ public sealed class TreeManifest
     internal TreeManifest(TreeEntry[] entries, bool hashContents, bool deferTreeHash)
     {
         document = new(1, OperatingSystem.IsWindows(), hashContents, entries);
-        Array.Sort(entries, (a, b) => StringComparer.Ordinal.Compare(a.RelativePath, b.RelativePath));
+        // Canonical manifests and freshly replayed full roots already have ordinal path order.
+        // Deltas and live walks can be unsorted. Keep the same sort and validation for those inputs.
+        for (int i = 1; i < entries.Length; i++)
+        {
+            if (string.CompareOrdinal(entries[i - 1].RelativePath, entries[i].RelativePath) <= 0) continue;
+            Array.Sort(entries, static (a, b) => string.CompareOrdinal(a.RelativePath, b.RelativePath));
+            break;
+        }
         Entries = Array.AsReadOnly(entries);
         children.Add("", new(ReFS.PathComparer));
         foreach (var e in entries)

@@ -21,16 +21,31 @@ public sealed record StoreOptions
     public long MaxPendingReclaimBytes { get; init; } = 8L << 30;
     /// <summary>MaxParallelism bounds content hashing and copy workers per operation. Path policies run serially within a scan.</summary>
     public CloneOptions CloneOptions { get; init; } = new();
+    /// <summary>Limit concurrent file-copy tasks across Apply operations on this store. Zero leaves
+    /// scheduling to each operation. Does not limit hashing, enumeration or synchronous deletion.</summary>
+    public int MaxCopyWorkers { get; init; }
     public Func<string, EntryPolicy>? Policy { get; init; }
     /// <summary>Change this identifier when the path policy changes to force a fresh index.</summary>
     public string PolicyVersion { get; init; } = "1";
     public int CompactEvery { get; init; } = 32;
     public int RotateAfter { get; init; } = 8000;
     public bool UseJournalNames { get; init; }
+    /// <summary>Maximum volume records per streaming workspace scan or recycle window. This does not
+    /// increase the public materialized USN batch limit or change the volume's journal configuration.</summary>
+    public int JournalScanLimit { get; init; } = 8_000_000;
     /// <summary>Collect per-instance phase totals for SnapshotStore.TakeTimings. Off by default.</summary>
     public bool CollectTimings { get; init; }
-    /// <summary>Maximum entries in the last generation retained for OpenRead and VisitFiles. Zero disables reuse.</summary>
+    /// <summary>Maximum entries in the validated snapshot retained for reads, manifests and full-root forks. Zero disables reuse.</summary>
     public int ReadIndexCacheEntries { get; init; } = 65_536;
+    /// <summary>Opt in to deduplicating new payloads smaller than 4096 bytes. Bounds SHA-256 owner
+    /// hints per store instance and per capture. Zero (default) uses the ordinary import pipeline.</summary>
+    public int SharedSmallFileEntries { get; init; }
+    /// <summary>Persist a bounded, disposable catalog for the next store instance. Requires a positive
+    /// SharedSmallFileEntries. Every selected payload is reopened and verified before sharing.</summary>
+    public bool PersistSmallFileHints { get; init; }
+    /// <summary>Maximum payload bytes retained per Windows Apply to serve multiple paths from the same
+    /// verified small owner. Requires SharedSmallFileEntries; zero disables shared reads, not deduplication.</summary>
+    public long SharedSmallFileReadBytes { get; init; } = 4L << 20;
     /// <summary>Optional synchronous read-ahead budget per direct Fork, in bytes. Zero (default) disables it.
     /// Reads whole newly cloned files of at least 8 MiB that fit the remaining budget. Selection among concurrent
     /// copies is unspecified. Only useful for consumers about to read large files; increases open time and I/O.</summary>
@@ -43,6 +58,8 @@ public sealed record StoreOptions
 
 public sealed record Checkpoint(GenerationId Id, int ChangedPaths, bool Incremental, int JournalRecords, string? FallbackReason)
 {
+    /// <summary>New file payloads served by another verified small-file owner in this capture.</summary>
+    public int SharedFiles { get; init; }
     public int HashedFiles { get; init; }
     public int ReusedHashes { get; init; }
     public int ScannedDirectories { get; init; }
@@ -79,6 +96,9 @@ internal sealed record Binding(string Root, bool Owned, GenerationId Base, Gener
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ForkSeed { get; init; }
+    // Keep the v2 binary seed intact. Old bindings rebaseline once; old readers ignore this member.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ulong ForkJournalBytes { get; init; }
 }
 internal sealed record Pointer(string Name, GenerationId Id);
 
@@ -127,10 +147,14 @@ public sealed partial class SnapshotStore
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CompactEvery, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.RotateAfter, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.JournalScanLimit, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxFiles);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxCopyWorkers);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxPendingReclaims);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxPendingReclaimBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(options.ReadIndexCacheEntries);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.SharedSmallFileEntries);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.SharedSmallFileReadBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(options.ForkReadAheadBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxLogicalBytes);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CloneOptions.MaxParallelism, 1);
@@ -138,6 +162,8 @@ public sealed partial class SnapshotStore
         ArgumentOutOfRangeException.ThrowIfNegative(options.CloneOptions.SmallFileBytes);
         if (!Enum.IsDefined(options.CloneOptions.Mode)) throw new ArgumentOutOfRangeException(nameof(options));
         Options = options;
+        if (options.MaxCopyWorkers > 0)
+            copyScheduler = new ConcurrentExclusiveSchedulerPair(TaskScheduler.Default, options.MaxCopyWorkers, 1).ConcurrentScheduler;
         timings = options.CollectTimings ? [] : null;
         Root = ReFS.PrivateDirectory(Canonical(root));
         string marker = Path.Combine(Root, "format");

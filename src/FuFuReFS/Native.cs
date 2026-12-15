@@ -130,7 +130,8 @@ internal static unsafe class Native
         return handle != null;
     }
 
-    private static SafeFileHandle? TryStorePath(string longPath, bool create, bool directory, out FileAttributes attributes)
+    private static SafeFileHandle? TryStorePath(string longPath, bool create, bool directory, out FileAttributes attributes,
+        bool delete = false)
     {
         attributes = default;
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763) && longPath.Length is > 7 and < 32767 &&
@@ -148,7 +149,8 @@ internal static unsafe class Native
                 var request = new ObjectAttributes { Size = (uint)sizeof(ObjectAttributes), Name = &text,
                     Attributes = caseInsensitive | dontReparse };
                 nint* ioStatus = stackalloc nint[2];
-                uint access = create ? (directory ? FileReadAttributes : FileWriteData | FileWriteAttributes)
+                uint access = delete ? DeleteAccess | FileReadAttributes :
+                    create ? (directory ? FileReadAttributes : FileWriteData | FileWriteAttributes)
                     : FileReadData | FileReadAttributes; // FILE_LIST_DIRECTORY has the same value as FILE_READ_DATA.
                 uint share = directory ? FileShareAll : create ? 0 : FileShareRead;
                 uint disposition = !create ? open : directory ? openIf : createNew;
@@ -277,6 +279,18 @@ internal static unsafe class Native
     {
         if (!CreateDirectoryW(longPath, 0))
             throw IoError(Marshal.GetLastPInvokeError(), longPath, "Cannot create a new directory: ");
+    }
+
+    // A private incremental repair must remove the exact object it inspected. Never close and
+    // retry by name if this filesystem cannot honor the guarded open or POSIX disposition.
+    internal static void DeleteVerified(string path, Guid expected, bool directory)
+    {
+        using var handle = TryStorePath(LongPath(path), false, directory, out _, delete: true);
+        if (handle == null || expected == Guid.Empty || TryFileIdentity(handle) != expected)
+            throw new IOException("Cannot confirm entry identity for repair: " + path);
+        var disp = new FileDispositionInfoEx { Flags = DispositionDelete | DispositionPosix | DispositionIgnoreReadOnly };
+        if (!SetDispositionInfoEx(handle, 21, ref disp, sizeof(FileDispositionInfoEx)))
+            throw IoError(Marshal.GetLastPInvokeError(), path);
     }
 
     internal static void DeleteEntryWindows(string longPath, bool isDirectory)

@@ -15,6 +15,8 @@ try
     ForkMetadataChecks.Run(Path.Combine(root, "fork-metadata"), args.Length > 0);
     await ReclaimChecks.Run(Path.Combine(root, "retire"), args.Length > 0);
     await WarmReturnChecks.Run(Path.Combine(root, "warm-return"), args.Length > 0);
+    WorkspaceReuseChecks.Run(Path.Combine(root, "workspace-reuse"), args.Length > 0);
+    SmallFileChecks.Run(Path.Combine(root, "shared-files"), args.Length > 0);
     await DeferredChecks.Run(Path.Combine(root, "deferred"), args.Length > 0);
     HistoryChecks.Run(Path.Combine(root, "history"));
     MergeChecks.Run(Path.Combine(root, "streaming"));

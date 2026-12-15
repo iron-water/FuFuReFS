@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -14,7 +13,14 @@ internal sealed class ForkBaseline
     private readonly Guid[] created;
     private UsnCursor start;
     private readonly Guid rootId;
+    internal Guid RootId => rootId;
     private bool invalidSource;
+    // Bound each journal window while materializing large forks, without a background reader or
+    // any volume configuration change. Partial windows are never themselves a deliverable proof.
+    internal const int JournalBatch = 16_384;
+    private Dictionary<Guid, bool>? fileStates;
+    private int closed, priorRecords;
+    private string? batchFailure;
     internal bool Reused { get; private set; }
 
     // The return path verified these IDs against the previous lease and restored all dirty files.
@@ -100,25 +106,41 @@ internal sealed class ForkBaseline
         Reused = true;
     }
 
-    private Guid[] Verify(Binding state, CancellationToken ct, out int records, out UsnCursor horizon)
+    // Called between joined copy batches, including partial/deferred ones. A previously closed
+    // identity stays in the dictionary so any later write still invalidates the entire proof.
+    internal void ObserveCopies(string root, ReadOnlySpan<Item> copies, CancellationToken ct)
     {
-        if (invalidSource || state.Current != Basis.Id || state.Identity != rootId || slots.Count != Index.Items.Count)
-            throw new InvalidDataException("Fork identity or selection changed.");
-        // Freeze the high-water mark BEFORE checking the tree. Every later write remains visible to Scan.
-        using var journal = new ChangeJournal(state.Root);
-        horizon = journal.Cursor;
+        if (batchFailure != null || invalidSource || Index.FileCount <= JournalBatch) return;
+        try
+        {
+            var states = fileStates ??= new(Index.FileCount);
+            foreach (var copy in copies)
+            {
+                var id = created[slots[copy.Path]];
+                if (id == Guid.Empty || !states.TryAdd(id, false)) throw new InvalidDataException("Missing or duplicate copy identity.");
+            }
+            if (states.Count - closed < JournalBatch) return;
+            using var journal = new ChangeJournal(root);
+            priorRecords += CheckCopies(journal, ct);
+            start = journal.Cursor;
+        }
+        catch (Exception e) when (ReFS.JournalUnavailable(e))
+        {
+            // Ordinary cold forks may proceed without a seed. Never resume after an unproved interval.
+            batchFailure = e.Message;
+            fileStates = null;
+        }
+    }
+
+    private int CheckCopies(ChangeJournal journal, CancellationToken ct)
+    {
+        var files = fileStates!;
         const uint create = 0x100, close = 0x80000000, basicInfo = 0x8000, data = 0x7;
-        int closed = 0;
-        var files = new Dictionary<Guid, bool>(Index.FileCount);
-        foreach (var value in created)
-            if (value != Guid.Empty && !files.TryAdd(value, false)) throw new InvalidDataException("Ambiguous copy identity.");
-        if (files.Count != Index.FileCount) throw new InvalidDataException("Missing copy identity.");
-        records = journal.Read(start, (change, _) =>
+        int records = journal.Read(start, (change, _) =>
         {
             if (!files.TryGetValue(change.FileId, out bool alreadyClosed)) return;
             if (Reused) throw new InvalidDataException("Returned copy changed before adoption.");
             // The exclusive copy accumulates CREATE, writes and timestamps through its first CLOSE.
-            // Attributes may be restored afterwards. Never discard later data writes, even with restored mtime.
             if (alreadyClosed)
             {
                 if ((change.Reason & ~(basicInfo | close)) != 0) throw new InvalidDataException("File changed during fork.");
@@ -133,8 +155,27 @@ internal sealed class ForkBaseline
             }
         }, ct);
         if (!Reused && closed != files.Count) throw new InvalidDataException("Incomplete copy journal.");
+        return records;
+    }
 
-        var ids = new Guid[slots.Count];
+    private byte[] Verify(Binding state, CancellationToken ct, out int records, out UsnCursor horizon)
+    {
+        if (invalidSource || state.Current != Basis.Id || state.Identity != rootId || slots.Count != Index.Items.Count)
+            throw new InvalidDataException("Fork identity or selection changed.");
+        // Freeze the high-water mark BEFORE checking the tree. Every later write remains visible to Scan.
+        using var journal = new ChangeJournal(state.Root);
+        horizon = journal.Cursor;
+        if (batchFailure != null) throw new InvalidDataException(batchFailure);
+        if (fileStates == null)
+        {
+            fileStates = new(Index.FileCount);
+            foreach (var value in created)
+                if (value != Guid.Empty && !fileStates.TryAdd(value, false)) throw new InvalidDataException("Ambiguous copy identity.");
+        }
+        if (fileStates.Count != Index.FileCount) throw new InvalidDataException("Missing copy identity.");
+        records = priorRecords + CheckCopies(journal, ct);
+
+        var ids = new byte[checked(16 * slots.Count)];
         int visited = 0;
         var directories = new Stack<string>();
         directories.Push("");
@@ -145,9 +186,9 @@ internal sealed class ForkBaseline
             {
                 string path = Path.Combine(dir, info.Name);
                 if (info.Id is not Guid id || id == Guid.Empty || id == rootId || !slots.TryGetValue(path, out int slot) ||
-                    ids[slot] != Guid.Empty || !Index.Items.TryGetValue(path, out var item) || item.Path != path ||
+                    new Guid(ids.AsSpan(slot * 16, 16)) != Guid.Empty || !Index.Items.TryGetValue(path, out var item) || item.Path != path ||
                     !Matches(path, item, info, id, slot)) throw new InvalidDataException("Fork entry changed: " + path);
-                ids[slot] = id;
+                id.TryWriteBytes(ids.AsSpan(slot * 16));
                 visited++;
                 if (info.Directory) directories.Push(path);
             }, ct, rejectLinks: true);
@@ -170,21 +211,34 @@ internal sealed class ForkBaseline
         }
     }
 
-    internal string Complete(Binding state, CancellationToken ct, out int records)
+    internal Binding Complete(Binding state, CancellationToken ct, out int records, bool bindNow, out Revision? bound)
     {
         var ids = Verify(state, ct, out records, out var horizon);
+        var seed = Encode(state, Basis.PolicyVersion, horizon, ids);
+        bound = null;
+        if (bindNow)
+        {
+            // Bind the exact bytes we just verified and encoded. The durable checksum + Base64 are
+            // for recovery, not a transport from this call back to the synchronous workspace.
+            if (!Index.BindIdentities(ids, rootId)) throw new InvalidDataException("Invalid fork identities.");
+            Index.PendingIds = ids;
+            bound = Basis with { RootId = rootId, Cursor = horizon, Fork = null };
+        }
+        return state with { ForkSeed = seed, ForkJournalBytes = horizon.MaximumSize };
+    }
+
+    internal static string Encode(Binding state, string policy, UsnCursor horizon, ReadOnlySpan<byte> ids)
+    {
         // The checksummed, temporary binding is consumed by the first successful checkpoint. No sidecar to orphan.
-        using var stream = new MemoryStream(checked(256 + 16 * ids.Length));
+        using var stream = new MemoryStream(checked(256 + ids.Length));
         using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
         writer.Write(state.Current.Key);
-        writer.Write(rootId.ToByteArray());
-        writer.Write(Basis.PolicyVersion);
+        writer.Write(state.Identity!.Value.ToByteArray());
+        writer.Write(policy);
         writer.Write(horizon.VolumeId);
         writer.Write(horizon.JournalId);
         writer.Write(horizon.NextUsn);
-        // Windows GUID layout equals Guid.TryWriteBytes on little-endian systems.
-        if (BitConverter.IsLittleEndian) writer.Write(MemoryMarshal.AsBytes(ids.AsSpan()));
-        else foreach (var id in ids) writer.Write(id.ToByteArray());
+        writer.Write(ids);
         var body = stream.GetBuffer().AsSpan(0, checked((int)stream.Length));
         return Convert.ToHexString(SHA256.HashData(body)) + Convert.ToBase64String(body);
     }
@@ -202,7 +256,8 @@ internal sealed class ForkBaseline
             using var reader = new BinaryReader(new MemoryStream(payload, 0, size, writable: false));
             if (reader.ReadString() != basis.Id.Key || new Guid(reader.ReadBytes(16)) != state.Identity ||
                 reader.ReadString() != policyVersion) return basis;
-            var cursor = new UsnCursor(reader.ReadString(), reader.ReadUInt64(), reader.ReadInt64());
+            var cursor = new UsnCursor(reader.ReadString(), reader.ReadUInt64(), reader.ReadInt64())
+                { MaximumSize = state.ForkJournalBytes };
             var ids = payload[(int)reader.BaseStream.Position..size];
             if (!index.BindIdentities(ids, state.Identity.Value)) return basis;
             index.PendingIds = ids;
@@ -214,15 +269,16 @@ internal sealed class ForkBaseline
 
 public sealed partial class SnapshotStore
 {
-    internal Binding FinishFork(Binding state, ForkBaseline? fork, CancellationToken ct)
+    internal Binding FinishFork(Binding state, ForkBaseline? fork, CancellationToken ct, out Revision? bound, bool bindNow = true)
     {
+        bound = null;
         if (fork == null) return state;
         using var meter = Measure(StorePhase.BindFork);
         try
         {
-            string seed = fork.Complete(state, ct, out int records);
+            var result = fork.Complete(state, ct, out int records, bindNow, out bound);
             if (meter != null) meter.JournalRecords = records;
-            return state with { ForkSeed = seed };
+            return result;
         }
         catch (Exception e) when (ReFS.JournalUnavailable(e))
         {

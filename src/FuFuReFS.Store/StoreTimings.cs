@@ -7,7 +7,11 @@ namespace FuFuReFS.Store;
 /// journal-backed initial import, Save can overlap Scan. Import batches and the journal fence count
 /// as separate Save calls. Bulk Save may overlap manifest encoding in PublishManifest. Do not sum
 /// overlapping or nested wall times.</summary>
-public enum StorePhase { Scan, Save, Apply, LoadIndex, PublishManifest, ValidateReadIndex, BindFork, ReserveCopies, Preflight, CopyFiles }
+public enum StorePhase
+{
+    Scan, Save, Apply, LoadIndex, PublishManifest, ValidateReadIndex, BindFork, ReserveCopies, Preflight, CopyFiles,
+    MoveToPool, MoveFromPool, BindRecycled, WriteBinding, RepairVerification, ShareSmallFiles, LoadSmallHints, SaveSmallHints
+}
 
 /// <summary>Totals for one phase. WallTime sums elapsed time per call. ParallelWorkerTime sums elapsed time
 /// across parallel file workers, including I/O waits. HashTime and CopyTime are subsets, not extra wall time.
@@ -40,6 +44,11 @@ public sealed partial class SnapshotStore
     }
 
     private PhaseMeter? Measure(StorePhase phase) => timings == null ? null : new(timings, phase);
+    internal void MovePoolTree(string from, string to, StorePhase phase)
+    {
+        using var meter = Measure(phase);
+        Directory.Move(from, to);
+    }
 
     // Per-partition counters avoid synchronization on the file path. Preserve raw ticks until reduction.
     private class FileMeter

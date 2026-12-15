@@ -16,6 +16,18 @@ internal sealed class DirectoryIndex(int capacity = 0)
     // A private workspace has rebound these IDs, but no generation contains the vector yet.
     internal byte[]? PendingIds { get; set; }
 
+    internal static DirectoryIndex FromSnapshot(IReadOnlyDictionary<string, Item> items, TreeManifest validated, CancellationToken ct)
+    {
+        var result = new DirectoryIndex(items.Count);
+        foreach (var item in items.Values)
+        {
+            ct.ThrowIfCancellationRequested();
+            result.Set(item.Path, item);
+        }
+        result.tree = validated;
+        return result;
+    }
+
     internal bool BindIdentities(byte[] ids, Guid rootId)
     {
         if (rootId == Guid.Empty || ids.Length != 16L * Items.Count) return false;
@@ -36,19 +48,47 @@ internal sealed class DirectoryIndex(int capacity = 0)
         tree = null;
         return true;
     }
+    // A reusable lease keeps the first value of each path touched by its checkpoints. Capture can also
+    // replace the entire index; in that case the original index stays with the lease, not the new writer.
+    private Dictionary<string, Item?>? undo;
+    internal void BeginLease() => undo = new(ReFS.PathComparer);
+    internal void ForgetLease() => undo = null;
+    internal bool RewindLease(CancellationToken ct, Dictionary<string, Item>? checkpointFiles)
+    {
+        var saved = undo ?? throw new InvalidOperationException("Untracked lease.");
+        undo = null;
+        if (Ambiguous) throw new InvalidDataException("Ambiguous workspace identity.");
+        // Remove all new identities first, including both sides of swaps and case-only renames.
+        foreach (var (path, prior) in saved)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (checkpointFiles != null && prior?.Entry.Kind == EntryKind.File &&
+                Items.TryGetValue(path, out var current) && current.Entry.Kind == EntryKind.File &&
+                current.Entry.FileId == prior.Entry.FileId && current.Path == prior.Path)
+                checkpointFiles.Add(path, current);
+            Set(path, null);
+        }
+        foreach (var old in saved.Values) if (old != null) Set(old.Path, old);
+        // Every edited path is still the same named file with its original ID; no topology changes.
+        return checkpointFiles?.Count == saved.Count;
+    }
+
     internal int FileCount { get; private set; }
+    internal int LinkCount { get; private set; }
     internal int InternalLinks { get; private set; }
     internal long Bytes { get; private set; }
     internal void Set(string path, Item? item)
     {
         bool removed = Items.Remove(path, out var old);
         if (!removed && item == null) return;
+        undo?.TryAdd(path, old);
         tree = null;
         var parent = Path.GetDirectoryName(path)!;
         if (old != null)
         {
             if (old.Entry.FileId is Guid prior) Names.Remove(prior);
             if (old.Entry.InternalAbsolute) InternalLinks--;
+            if (old.Entry.Kind is not (EntryKind.File or EntryKind.Directory)) LinkCount--;
             var siblings = Children[parent];
             siblings.Remove(path);
             if (siblings.Count == 0) Children.Remove(parent);
@@ -57,6 +97,7 @@ internal sealed class DirectoryIndex(int capacity = 0)
         if (item == null) return;
         Items.Add(path, item);
         if (item.Entry.InternalAbsolute) InternalLinks++;
+        if (item.Entry.Kind is not (EntryKind.File or EntryKind.Directory)) LinkCount++;
         if (item.Entry.Kind == EntryKind.File) { FileCount++; Bytes = checked(Bytes + item.Entry.Length); }
         if (!Children.TryGetValue(parent, out var names)) Children[parent] = names = new(ReFS.PathComparer);
         names.Add(path);
@@ -122,6 +163,15 @@ public sealed partial class SnapshotStore
         return r;
     }
 
+    internal static void ValidateItem(Item item)
+    {
+        if (!Enum.IsDefined(item.Policy) || item.Policy == EntryPolicy.Exclude || item.Path != ReFS.CheckedRelative(item.Path) ||
+            (item.Entry.Kind == EntryKind.File) != item.Owner.HasValue) throw new InvalidDataException("Malformed stored item.");
+        if (item.Owner is { } owner) _ = owner.Key;
+        if (item.OwnerPath != null && (!item.Owner.HasValue || item.OwnerPath != ReFS.CheckedRelative(item.OwnerPath)))
+            throw new InvalidDataException("Invalid owner path.");
+    }
+
     internal DirectoryIndex Load(GenerationId id) => LoadIndex(id, requireAvailable: false, out _);
     private DirectoryIndex LoadIndex(GenerationId id, bool requireAvailable, out Revision tip, List<ManifestStamp>? proof = null)
     {
@@ -148,11 +198,7 @@ public sealed partial class SnapshotStore
                 foreach (var item in part.Updates) index.Set(ReFS.CheckedRelative(item.Path), null);
             foreach (var item in part.Updates)
             {
-                if (!Enum.IsDefined(item.Policy) || item.Policy == EntryPolicy.Exclude || item.Path != ReFS.CheckedRelative(item.Path) ||
-                    (item.Entry.Kind == EntryKind.File) != item.Owner.HasValue) throw new InvalidDataException("Malformed stored item.");
-                if (item.Owner is { } owner) _ = owner.Key;
-                if (item.OwnerPath != null && (!item.Owner.HasValue || item.OwnerPath != ReFS.CheckedRelative(item.OwnerPath)))
-                    throw new InvalidDataException("Invalid owner path.");
+                ValidateItem(item);
                 index.Set(item.Path, item);
             }
         }
@@ -163,7 +209,7 @@ public sealed partial class SnapshotStore
     public TreeManifest Manifest(GenerationId id)
     {
         using var access = Enter();
-        return Load(id).Tree();
+        return ReadSnapshot(id, default).Tree;
     }
     public void ExportJsonLines(GenerationId id, Stream destination)
     {
@@ -203,7 +249,8 @@ public sealed partial class SnapshotStore
     // Staging keeps partial generations invisible. Only explicit history truncation rewrites a published v2 manifest.
     private byte[] Save(Revision revision, string root, CancellationToken ct, ParallelCapture? parallel)
     {
-        var files = revision.Updates.Where(i => i.Owner == revision.Id && parallel?.Prepared(i) != true).ToArray();
+        // Aliases in this generation name the canonical file via OwnerPath. Write it exactly once.
+        var files = revision.Updates.Where(i => i.Owner == revision.Id && i.OwnerPath == null && parallel?.Prepared(i) != true).ToArray();
         int workers = Options.CloneOptions.MaxParallelism;
         bool overlap = files.Length >= HashBatchSize && workers >= 4;
         return Stage(revision.Id, stage =>

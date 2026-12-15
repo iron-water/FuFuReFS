@@ -15,7 +15,7 @@ public sealed partial class WarmLease
     {
         ct.ThrowIfCancellationRequested();
         var current = Interlocked.Exchange(ref workspace, null) ?? throw new ObjectDisposedException(nameof(WarmLease));
-        using (current) return pool.Return(current, initial, ct);
+        using (current) return current.Recycle(pool, initial, ct);
     }
 }
 
@@ -30,56 +30,101 @@ public sealed partial class Workspace
             CheckOpen(ct);
             using var access = Store.Enter(ct);
             if (!binding.Owned || binding.Identity == null) throw new IOException("Cannot recycle this directory.");
-            Directory.Move(Root, target);
+            Store.MovePoolTree(Root, target, StorePhase.MoveToPool);
             try { File.Delete(Store.WorkspaceFile(Root, ".json")); }
             catch { Directory.Move(target, Root); throw; }
+            DetachProof();
             Dispose();
         }
+    }
+
+    // Transfer the original bound index exclusively. Dispose must not publish it to the spare cache.
+    private void DetachProof()
+    {
+        if (recycleProof == null) return;
+        if (ReferenceEquals(index, recycleProof.Index))
+        {
+            if (!Store.Options.TrustMetadataOnRescan) recycleProof.NoteCheckpoint(revision, checkpointDigest);
+            index = null;
+        }
+        recycleProof = null;
     }
 }
 
 public sealed partial class WarmPool
 {
-    internal bool Return(Workspace workspace, Binding initial, CancellationToken ct)
+    internal bool Return(Workspace workspace, Binding initial, CancellationToken ct, RecycleProof? proof)
     {
-        Enter();
+        var baseline = proof?.Basis.Id ?? initial.Current;
+        try { Enter(); }
+        catch (ObjectDisposedException) when (registered)
+        {
+            workspace.DestroyPermanently(ct);
+            return false;
+        }
+        bool reserved = false, retained = false;
         try
         {
-            if (poolRoot == null || initial.ForkSeed == null || MissingSlots() < 1 || !TryEnterBuildSlot())
+            // Reserve the vacancy as well as the worker. Concurrent rents, builds and returns must not
+            // all spend time repairing a tree for the same last vacancy.
+            if (poolRoot != null && (registered ? proof != null && !workspace.PreferCold(branch, proof) : initial.ForkSeed != null)
+                && TryEnterBuildSlot())
             {
-                workspace.Destroy(ct);
+                lock (gate)
+                {
+                    if (disposed == 0 && ready.Count + advancing < options.Capacity)
+                    {
+                        advancing++;
+                        reserved = true;
+                    }
+                }
+                if (!reserved) ReleaseBuildSlot();
+            }
+            if (!reserved)
+            {
+                workspace.DestroyPermanently(ct);
                 return false;
             }
-            var path = Path.Combine(poolRoot, "entry-" + Guid.NewGuid().ToString("N"));
-            bool moved = false, retained = false;
+            var path = Path.Combine(poolRoot!, "entry-" + Guid.NewGuid().ToString("N"));
+            bool moved = false;
             try
             {
-                EnsureRealDirectory(poolRoot);
+                CheckPoolRoot();
                 workspace.MoveToPool(path, ct);
                 moved = true;
                 using var linked = LinkCancellation(ct, out var token);
-                var reset = ResetReturned(initial, path, token);
+                RecycleWork work = default;
+                var reset = proof == null ? ResetReturned(initial, path, token) : RepairReturned(proof, path, token, out work);
                 if (reset == null) return false;
                 var result = RollForward(reset.Value, token);
                 token.ThrowIfCancellationRequested();
                 if (result.Outcome != RollOutcome.Rolled || store.Head(branch) != result.Entry.Baseline) return false;
                 lock (gate)
                 {
-                    if (disposed != 0 || ready.Count + advancing >= options.Capacity) return false;
+                    if (disposed != 0) return false;
+                    advancing--;
                     ready.Enqueue(result.Entry);
-                    if (result.Entry.Baseline != initial.Current) Interlocked.Increment(ref advanced);
                     retained = true;
+                    if (result.Entry.Baseline != baseline) Interlocked.Increment(ref advanced);
+                    if (proof != null)
+                    {
+                        recycled++;
+                        RecordWork(work);
+                    }
                     return true;
                 }
             }
-            catch (Exception e) when (IsAdvanceFailure(e) || ReFS.JournalUnavailable(e))
+            catch (OperationCanceledException) when (moved && registered && !ct.IsCancellationRequested && lifetime.IsCancellationRequested)
             {
-                if (!moved) workspace.Destroy(ct);
+                return false; // Pool disposal must not cancel a caller's synchronous Destroy.
+            }
+            catch (Exception e) when (CanDiscard(e))
+            {
+                if (!moved) workspace.DestroyPermanently(ct);
                 return false;
             }
             finally
             {
-                ReleaseBuildSlot();
                 if (moved && !retained)
                 {
                     EnsureRealDirectory(path);
@@ -89,7 +134,16 @@ public sealed partial class WarmPool
                 }
             }
         }
-        finally { Exit(); }
+        finally
+        {
+            lock (gate)
+            {
+                if (reserved && !retained) advancing--;
+                if (registered && !retained) recycleMisses++;
+            }
+            if (reserved) ReleaseBuildSlot();
+            Exit();
+        }
     }
 
     // Only reuse a proven fork whose namespace has stayed intact. Unsupported USN reasons,

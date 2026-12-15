@@ -82,6 +82,19 @@ internal static class BatchCaptureChecks
                 File.GetAttributes(restored).HasFlag(FileAttributes.ReadOnly) == sample.ReadOnly &&
                 File.GetLastWriteTimeUtc(restored) == sample.Mtime, "reopened bytes, hash, flags and mtime of " + sample.Path);
         }
+        var tail = Directory.CreateDirectory(Path.Combine(caseRoot, "tail")).FullName;
+        byte[] block = new byte[1 << 20];
+        for (int n = 0; n < 2; n++)
+        {
+            block[^1] = (byte)n;
+            File.WriteAllBytes(Path.Combine(tail, $"file{n}"), block);
+        }
+        auto.TakeTimings();
+        var pair = auto.Initialize("tail", tail);
+        var measured = Phases(auto);
+        Check(measured[StorePhase.Scan].ParallelWorkerTime > TimeSpan.Zero &&
+            measured[StorePhase.Scan].HashedBytes == 2L * block.Length && measured[StorePhase.Save].HashedBytes == 2L * block.Length &&
+            auto.Manifest(pair).RootHash == ReFS.CaptureManifest(tail, true).RootHash, "two large files parallelize and verify both copies");
         Console.WriteLine("PASS batch capture of eighty files across serial and parallel stores");
         if (native) CrossVolume(caseRoot);
     }

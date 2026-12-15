@@ -32,6 +32,8 @@ internal static class ReadIndexChecks
         Parallel.For(0, 4, _ => Check(Read(g0) == "alpha", "concurrent first read"));
         ExpectPhases(1, 3);
         var manifest = store.Manifest(g0);
+        Check(ReferenceEquals(manifest, store.Manifest(g0)), "reuse the immutable validated tree");
+        ExpectPhases(0, 2);
         var reference = ReFS.CaptureManifest(P("source"), hashContents: true);
         Parallel.For(0, 4, _ => Check(manifest.RootHash == reference.RootHash && manifest.Compare(reference).Count == 0,
             "deferred directory hashes match the eager manifest"));
@@ -39,6 +41,17 @@ internal static class ReadIndexChecks
         for (int i = 0; i < 2; i++) limited.OpenRead(g0, "a").Dispose();
         Check(limited.TakeTimings().Single() is { Phase: StorePhase.LoadIndex, Calls: 2 }, "directories count toward limit");
         Reject<ArgumentOutOfRangeException>(() => SnapshotStore.Open(store.Root, new() { ReadIndexCacheEntries = -1 }));
+        Reject<ArgumentOutOfRangeException>(() => SnapshotStore.Open(store.Root, new() { MaxCopyWorkers = -1 }));
+        var bounded = SnapshotStore.Open(store.Root, new() { MaxCopyWorkers = 1 });
+        Parallel.For(0, 4, i =>
+        {
+            using var fork = bounded.Fork(g0, P("bounded" + i));
+            Check(ReFS.CaptureManifest(fork.Root, true).RootHash == reference.RootHash, "shared worker budget");
+            File.WriteAllText(Path.Combine(fork.Root, "b"), i.ToString());
+            Check(fork.Checkpoint().ChangedPaths == 1, "fork indices stay private");
+            fork.Destroy();
+        });
+        Check(bounded.Manifest(g0).RootHash == reference.RootHash, "concurrent writers leave the snapshot untouched");
 
         store.CreateBranch("old", g0);
         using var writer = store.Fork("main", P("writer"));
@@ -78,6 +91,8 @@ internal static class ReadIndexChecks
         Reject<InvalidOperationException>(() => Read(g0, "sub/c")); // The inherited file is still physically present.
         Reject<InvalidOperationException>(() => store.VisitFiles(g0, (_, _) => throw new Exception("visited reclaimed bytes")));
         Reject<InvalidOperationException>(() => Read(g1));
+        Check(store.Manifest(g0).RootHash == reference.RootHash, "retained metadata remains readable without payload access");
+        Reject<InvalidOperationException>(() => store.Fork(g0, P("expired")));
         Check(Read(g2) == "one" && Read(g2, "sub/c") == "gamma", "current data survives parent expiry");
         store.TakeTimings();
         collector.CollectGarbage(new() { CurrentOnly = true });
@@ -106,6 +121,8 @@ internal static class ReadIndexChecks
                 File.WriteAllBytes(file, corrupt);
                 File.SetLastWriteTimeUtc(file, stamp);
                 Reject<InvalidDataException>(() => store.OpenRead(tip, "a").Dispose());
+                Reject<InvalidDataException>(() => store.Manifest(id));
+                Reject<InvalidDataException>(() => store.Fork(id, store.Root + "-invalid"));
                 Reject<InvalidDataException>(() => store.VisitFiles(tip, (_, _) => throw new Exception("invalid visitor")));
                 if (id != parent) continue;
                 // A new but self-consistent digest must trigger full validation of inherited entries.

@@ -6,7 +6,13 @@ using Microsoft.Win32.SafeHandles;
 namespace FuFuReFS;
 
 /// <summary>Position in an existing volume journal. A checkpoint becomes invalid if the journal is replaced or truncated.</summary>
-public readonly record struct UsnCursor(string VolumeId, ulong JournalId, long NextUsn);
+public readonly record struct UsnCursor(string VolumeId, ulong JournalId, long NextUsn)
+{
+    /// <summary>Capacity observed at capture. ReFS can reset numbering without changing the journal ID
+    /// on resize. Legacy cursors without this observation must rebaseline. Not an epoch: after an
+    /// external same-size reset, explicitly discard any outstanding cursors.</summary>
+    public ulong MaximumSize { get; init; }
+}
 public readonly record struct UsnChange(Guid FileId, Guid ParentId, uint Reason, FileAttributes Attributes);
 public sealed record UsnBatch(UsnCursor Next, IReadOnlyList<UsnChange> Records);
 
@@ -53,9 +59,10 @@ internal sealed class ChangeJournal : IDisposable
         {
             if (handle.IsInvalid) throw new Win32Exception();
             byte[] q = new byte[128];
-            if (Control(QueryJournal, null, q) < 32) throw new InvalidDataException("Incomplete USN journal header.");
+            if (Control(QueryJournal, null, q) < 48) throw new InvalidDataException("Incomplete USN journal header.");
             oldest = Math.Max(BitConverter.ToInt64(q, 8), BitConverter.ToInt64(q, 24));
-            Cursor = new(volume.VolumeId, BitConverter.ToUInt64(q), BitConverter.ToInt64(q, 16));
+            Cursor = new(volume.VolumeId, BitConverter.ToUInt64(q), BitConverter.ToInt64(q, 16))
+                { MaximumSize = BitConverter.ToUInt64(q, 40) };
             if (tryNames)
             {
                 // Opening the volume without the trailing slash is optional. The default reader needs no elevation.
@@ -67,20 +74,23 @@ internal sealed class ChangeJournal : IDisposable
         catch { handle.Dispose(); throw; }
     }
 
-    internal int Read(UsnCursor since, Action<UsnChange, string?> visit, CancellationToken ct)
+    // The public batch and visitors that might accumulate per-record state keep the smaller ceiling.
+    // Only bounded streaming visitors should opt in to a larger window.
+    internal int Read(UsnCursor since, Action<UsnChange, string?> visit, CancellationToken ct, int limit = 1_000_000)
     {
         ct.ThrowIfCancellationRequested();
         if (since.VolumeId != Cursor.VolumeId || since.JournalId != Cursor.JournalId ||
+            since.MaximumSize == 0 || since.MaximumSize != Cursor.MaximumSize ||
             since.NextUsn < oldest || since.NextUsn > Cursor.NextUsn)
             throw new JournalGapException("USN cursor lost continuity.");
         long at = since.NextUsn;
         if (at == Cursor.NextUsn) return 0;
-        byte[] output = ArrayPool<byte>.Shared.Rent(65536);
-        try { return ReadPages(at, visit, output, ct); }
+        byte[] output = ArrayPool<byte>.Shared.Rent(Cursor.NextUsn - at >= 1 << 20 ? 256 * 1024 : 65536);
+        try { return ReadPages(at, visit, output, ct, limit); }
         finally { ArrayPool<byte>.Shared.Return(output); }
     }
 
-    private int ReadPages(long at, Action<UsnChange, string?> visit, byte[] output, CancellationToken ct)
+    private int ReadPages(long at, Action<UsnChange, string?> visit, byte[] output, CancellationToken ct, int limit)
     {
         byte[] input = new byte[48];
         Array.Fill(input, (byte)0xff, 8, 4);
@@ -101,7 +111,8 @@ internal sealed class ChangeJournal : IDisposable
                 length = BitConverter.ToInt32(output, pos);
                 if (length < 76 || length > size - pos) throw new InvalidDataException("Invalid USN record length.");
                 if (BitConverter.ToInt64(output, pos + 40) >= Cursor.NextUsn) return count;
-                if (++count > 1_000_000) throw new JournalGapException("USN batch exceeds the scan budget.");
+                if (count == limit) throw new JournalGapException("USN batch exceeds the scan budget.");
+                count++;
                 uint reason = BitConverter.ToUInt32(output, pos + 56);
                 string? name = null;
                 if (HasNames && (reason & NamespaceChange) != 0)

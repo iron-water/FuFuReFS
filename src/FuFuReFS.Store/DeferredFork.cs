@@ -239,7 +239,7 @@ public sealed partial class Workspace
                 {
                     VerifyRoot(binding);
                     ct.ThrowIfCancellationRequested();
-                    binding = store.FinishFork(binding, tracking, ct);
+                    binding = store.FinishFork(binding, tracking, ct, out _, bindNow: false);
                     ct.ThrowIfCancellationRequested();
                     SnapshotStore.Write(store.WorkspaceFile(binding.Root, ".json"), binding);
                     return binding;

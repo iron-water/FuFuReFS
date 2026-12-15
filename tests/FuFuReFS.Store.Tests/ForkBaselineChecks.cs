@@ -68,7 +68,15 @@ internal static class ForkBaselineChecks
         string db = Path.Combine(root, "db"), work = Path.Combine(root, "work");
         var store = SnapshotStore.Open(db);
         var seed = store.Initialize("main", source);
-        foreach (string fault in new[] { "damaged", "legacy", "gap", "policy" })
+        var cursor = ReFS.GetUsnCursor(source);
+        Check(cursor.MaximumSize != 0, "journal capacity is captured");
+        foreach (var stale in new[] { cursor with { MaximumSize = cursor.MaximumSize + 1 },
+            new UsnCursor(cursor.VolumeId, cursor.JournalId, cursor.NextUsn) })
+        {
+            try { ReFS.ReadUsnChanges(source, stale); throw new Exception("Accepted an unprovable journal window"); }
+            catch (InvalidDataException) { Check(true, "reject unknown or changed capacity even for in-range cursors"); }
+        }
+        foreach (string fault in new[] { "damaged", "legacy", "gap", "policy", "resize", "pre-capacity", "budget" })
         {
             store.Fork(seed, work).Dispose();
             string state = Directory.GetFiles(Path.Combine(db, "workspaces"), "*.json").Single();
@@ -76,6 +84,8 @@ internal static class ForkBaselineChecks
             string proof = json["ForkSeed"]!.GetValue<string>();
             if (fault == "legacy") json.AsObject().Remove("ForkSeed");
             if (fault == "damaged") json["ForkSeed"] = "!" + proof[1..];
+            if (fault == "resize") json["ForkJournalBytes"] = cursor.MaximumSize + 1;
+            if (fault == "pre-capacity") json.AsObject().Remove("ForkJournalBytes");
             if (fault == "gap")
             {
                 // Move NextUsn to an impossible position without changing the real volume journal.
@@ -84,13 +94,15 @@ internal static class ForkBaselineChecks
                 json["ForkSeed"] = Convert.ToHexString(SHA256.HashData(body)) + Convert.ToBase64String(body);
             }
             File.WriteAllText(state, json.ToJsonString());
-            var reopened = SnapshotStore.Open(db, new() { PolicyVersion = fault == "policy" ? "2" : "1" });
+            var reopened = SnapshotStore.Open(db, new() { PolicyVersion = fault == "policy" ? "2" : "1",
+                JournalScanLimit = fault == "budget" ? 1 : 8_000_000 });
             using var ws = reopened.OpenWorkspace(work);
             var file = Path.Combine(work, "a");
             var stamp = File.GetLastWriteTimeUtc(file);
             File.WriteAllText(file, "zz");
             File.SetLastWriteTimeUtc(file, stamp);
-            if (fault == "gap") Check(ws.InspectChanges().Overflow, "journal discontinuity is reported");
+            if (fault is "gap" or "resize" or "pre-capacity" or "budget")
+                Check(ws.InspectChanges().Overflow, fault + " discontinuity is reported");
             var c = ws.Checkpoint();
             Check(!c.Incremental && c.HashedFiles == 3 && c.ChangedPaths == 1, fault + " binding forces a full scan");
             Same(reopened, c.Id, work, fault + " fallback preserves same-metadata edit");
