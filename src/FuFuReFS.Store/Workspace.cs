@@ -26,9 +26,7 @@ public sealed partial class SnapshotStore
         }
         if (candidate is { } cached && (!forFork || Matches(cached.Proof!, ct)))
             return (cached.Revision, cached.Index);
-        // Initialize supplies the serialized seed even before any branch has been created.
-        var index = LoadIndex(id, requireAvailable: false, out var revision,
-            forFork && readView?.Initial?.Id == id ? new List<ManifestStamp>() : null);
+        var index = LoadIndex(id, requireAvailable: false, out var revision);
         return (revision, index);
     }
 

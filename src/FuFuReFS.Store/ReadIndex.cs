@@ -3,7 +3,8 @@ namespace FuFuReFS.Store;
 public sealed partial class SnapshotStore
 {
     // One slot per store. A reader retains the entire immutable view even if another generation replaces it.
-    // A newly written full revision can skip decoding, but must still pass normal index/tree validation once.
+    // Keep at most one full revision in that slot. A matching digest can skip decoding during replay,
+    // not the normal index/tree validation. When Items is present the two views share immutable records.
     private readonly record struct ManifestStamp(GenerationId Id, byte[] Digest);
     private sealed record ReadView(ManifestStamp[] Chain, IReadOnlyDictionary<string, Item>? Items, Revision? Initial);
     private volatile ReadView? readView;
@@ -15,7 +16,7 @@ public sealed partial class SnapshotStore
             readView = new([new(initial.Id, digest)], null, initial);
     }
 
-    private ManifestStamp[]? RememberIndex(DirectoryIndex index, List<ManifestStamp>? chain, bool sharedWithWriter)
+    private ManifestStamp[]? RememberIndex(DirectoryIndex index, Revision tip, List<ManifestStamp>? chain, bool sharedWithWriter)
     {
         if (chain == null || index.Items.Count > Options.ReadIndexCacheEntries || chain.Count > Options.ReadIndexCacheEntries)
             return null;
@@ -25,7 +26,9 @@ public sealed partial class SnapshotStore
         if (sharedWithWriter || items.EnsureCapacity(0) > Options.ReadIndexCacheEntries)
             items = new Dictionary<string, Item>(items, ReFS.PathComparer);
         var proof = chain.ToArray();
-        readView = new(proof, items, null);
+        // Only retain full, canonical roots. A delta may retain far more entries than its visible tree.
+        var full = tip.StorageParent == null && tip.Updates.Length == items.Count && tip.Removed.Length == 0 && tip.Fork == null;
+        readView = new(proof, items, full ? tip : null);
         return proof;
     }
 
@@ -61,8 +64,8 @@ public sealed partial class SnapshotStore
             if (!ReferenceEquals(current, view) && current?.Items != null && current.Chain[0].Id == id && Matches(current.Chain, ct))
                 return current.Items;
             var chain = new List<ManifestStamp>();
-            var index = LoadIndex(id, requireAvailable: false, out _, chain);
-            RememberIndex(index, chain, sharedWithWriter: false);
+            var index = LoadIndex(id, requireAvailable: false, out var tip, chain);
+            RememberIndex(index, tip, chain, sharedWithWriter: false);
             return index.Items;
         }
     }

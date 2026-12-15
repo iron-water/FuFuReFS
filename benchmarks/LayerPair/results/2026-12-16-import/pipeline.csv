@@ -1,0 +1,5 @@
+run,variant,operation_ms,scan_ms,save_ms,save_calls,save_journal_records,scan_hashed_bytes,save_hashed_bytes,verified
+1,pipeline,1293.1099,329.7979,1092.4793,9,7224,10240000,10240000,True
+2,base,1420.4633,224.0903,1064.1889,1,0,10240000,10240000,True
+3,base,1399.7183,218.0925,1045.6901,1,0,10240000,10240000,True
+4,pipeline,1309.9642,323.6728,1084.2954,9,7226,10240000,10240000,True

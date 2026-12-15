@@ -261,7 +261,8 @@ public sealed partial class SnapshotStore
             hashes ??= new (string, UnixFileMode?)[HashBatchSize];
             try
             {
-                Parallel.For(0, pending.Count, new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = ct },
+                int workers = parallelism - (parallel?.BackgroundWorkers ?? 0);
+                Parallel.For(0, pending.Count, new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = ct },
                     () => meter == null ? null : new FileMeter(),
                     (i, _, worker) => { hashes[i] = Hash(pending[i], worker); return worker; },
                     worker => meter?.AddWorker(worker!));
@@ -272,6 +273,9 @@ public sealed partial class SnapshotStore
             }
             ct.ThrowIfCancellationRequested();
             for (int i = 0; i < pending.Count; i++) AddFile(pending[i], hashes[i]);
+            // An initial scan appends one new item per hash. Only overlap long, journal-backed imports.
+            if (previous == null && next.HasValue && rootId.HasValue && pending.Count == HashBatchSize && hashed >= 4 * HashBatchSize)
+                parallel?.Offer(id, root, updates, ct);
             pending.Clear();
         }
 
@@ -301,7 +305,11 @@ public sealed partial class SnapshotStore
         GenerationId? mergedParent = null)
     {
         var index = cache ?? new DirectoryIndex();
-        using var parallel = OperatingSystem.IsWindows() && previous != null && Options.CloneOptions.MaxParallelism >= 2
+        int workers = Options.CloneOptions.MaxParallelism;
+        // With quotas or policy callbacks retain the scan-before-writing contract, even on the first import.
+        bool pipeline = previous == null && workers >= 6 && Options.Policy == null &&
+            Options.MaxFiles == int.MaxValue && Options.MaxLogicalBytes == long.MaxValue;
+        using var parallel = OperatingSystem.IsWindows() && (pipeline || previous != null && workers >= 2)
             ? new ParallelCapture(this) : null;
         var scan = Scan(root, previous, index, ct, parallel);
         var (id, rootId, next, updates, missing, incremental, records, _, reason, _, _, _) = scan;
@@ -335,6 +343,7 @@ public sealed partial class SnapshotStore
         if (!compact && inheritsEntries && rootId.HasValue && (index.PendingIds != null || previous?.Fork != null))
             revision = revision with { RootId = null, Cursor = null, Fork = new(rootId.Value, next, index.PendingIds) };
         index.PendingIds = null;
+        if (pipeline) parallel?.FinishImport(root, index, rootId, next, ct);
         var digest = Save(revision, root, ct, parallel);
         return new(revision, index, new(id, changed, incremental, records, reason)
             { HashedFiles = scan.HashedFiles, ReusedHashes = scan.ReusedHashes, ScannedDirectories = scan.ScannedDirectories }, digest);

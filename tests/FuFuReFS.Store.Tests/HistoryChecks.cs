@@ -103,5 +103,15 @@ internal static class HistoryChecks
                 "v1 payload-only owners survive migration, GC and backup");
         File.WriteAllText(Path.Combine(legacy, "format"), JsonSerializer.Serialize($"FuFuReFS.Store/2/{platform}/migrating"));
         Check(SnapshotStore.Open(legacy).FindMergeBase(start, delta) == start, "interrupted upgrade is resumable");
+        string marker = P("store/format");
+        string format = JsonSerializer.Serialize("FuFuReFS.Store/2/" + platform);
+        Check(File.ReadAllText(marker) == format && File.ReadAllText(P("store/locks/gc")) == "1",
+            "bootstrap writes canonical v2 JSON");
+        File.WriteAllText(marker, " " + format + "\n");
+        Check(SnapshotStore.Open(P("store")).Head("trunk") == next, "noncanonical valid v2 marker reopens");
+        File.WriteAllText(marker, format.Replace("/2/", "/9/"));
+        try { SnapshotStore.Open(P("store")); throw new Exception("accepted unexpected version"); }
+        catch (InvalidDataException) { Check(true, "same-length incompatible store format rejected"); }
+        finally { File.WriteAllText(marker, format); }
     }
 }

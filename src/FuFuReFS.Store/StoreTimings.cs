@@ -3,8 +3,9 @@ using System.Diagnostics;
 namespace FuFuReFS.Store;
 
 /// <summary>Save covers staging file data. PublishManifest covers manifest publication.
-/// ReserveCopies, Preflight and CopyFiles are nested within Apply. For a large single-file edit Save
-/// can overlap Scan. Bulk Save may overlap manifest encoding in PublishManifest. Do not sum
+/// ReserveCopies, Preflight and CopyFiles are nested within Apply. On a large single-file edit or
+/// journal-backed initial import, Save can overlap Scan. Import batches and the journal fence count
+/// as separate Save calls. Bulk Save may overlap manifest encoding in PublishManifest. Do not sum
 /// overlapping or nested wall times.</summary>
 public enum StorePhase { Scan, Save, Apply, LoadIndex, PublishManifest, ValidateReadIndex, BindFork, ReserveCopies, Preflight, CopyFiles }
 

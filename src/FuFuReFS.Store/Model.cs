@@ -103,6 +103,26 @@ public sealed partial class SnapshotStore
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         return JsonSerializer.Deserialize<T>(stream) ?? throw new InvalidDataException(path);
     }
+    // The v2 marker is a fixed ASCII JSON string. Keep the exact same on-disk bytes and the full
+    // JSON parser for legacy, migrating or differently formatted markers. No user text is interpolated.
+    private static readonly string Platform = OperatingSystem.IsWindows() ? "Windows" : "Unix";
+    private static readonly string CurrentFormat = "FuFuReFS.Store/2/" + Platform;
+    private static readonly byte[] FormatBytes = Encoding.UTF8.GetBytes("\"" + CurrentFormat + "\"");
+
+    private static string ReadFormat(string path)
+    {
+        ReFS.NoLinks(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (stream.Length == FormatBytes.Length)
+        {
+            Span<byte> bytes = stackalloc byte[FormatBytes.Length];
+            stream.ReadExactly(bytes);
+            if (bytes.SequenceEqual(FormatBytes)) return CurrentFormat;
+            stream.Position = 0;
+        }
+        return JsonSerializer.Deserialize<string>(stream) ?? throw new InvalidDataException(path);
+    }
+
     private SnapshotStore(string root, StoreOptions options)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CompactEvery, 1);
@@ -122,20 +142,19 @@ public sealed partial class SnapshotStore
         Root = ReFS.PrivateDirectory(Canonical(root));
         string marker = Path.Combine(Root, "format");
         using var init = AtomicFiles.Lock(Path.Combine(Root, ".open.lock"), default);
-        string platform = OperatingSystem.IsWindows() ? "Windows" : "Unix";
-        string format = "FuFuReFS.Store/2/" + platform;
+        string format = CurrentFormat;
         if (!File.Exists(marker))
         {
             if (Directory.EnumerateFileSystemEntries(Root).Any(p => Path.GetFileName(p) != ".open.lock"))
                 throw new IOException("SnapshotStore requires a private empty directory.");
-            Write(marker, format, false);
+            AtomicFiles.Write(marker, static file => file.Write(FormatBytes), false);
         }
-        string found = Read<string>(marker);
-        if (found != format && found != "FuFuReFS.Store/1/" + platform && found != format + "/migrating")
+        string found = ReadFormat(marker);
+        if (found != format && found != "FuFuReFS.Store/1/" + Platform && found != format + "/migrating")
             throw new InvalidDataException("Incompatible snapshot store format.");
         foreach (string area in new[] {"generations", "heads", "workspaces", "pins", "locks"})
             ReFS.PrivateDirectory(Path.Combine(Root, area));
-        if (!File.Exists(PathIn("locks", "gc"))) Write(PathIn("locks", "gc"), 1, false);
+        if (!File.Exists(PathIn("locks", "gc"))) AtomicFiles.Write(PathIn("locks", "gc"), static file => file.Write("1"u8), false);
         if (found != format) Upgrade(marker, format);
         ResumeReclaims();
     }
@@ -185,7 +204,7 @@ public sealed partial class SnapshotStore
         using var guard = LockBranch(branch, default);
         var chain = Options.ReadIndexCacheEntries == 0 ? null : new List<ManifestStamp>();
         var index = LoadIndex(from, requireAvailable: true, out var revision, chain);
-        var proof = RememberIndex(index, chain, sharedWithWriter: true);
+        var proof = RememberIndex(index, revision, chain, sharedWithWriter: true);
         Write(HeadPath(branch), new Pointer(branch, from), false);
         // A subsequent fork can verify the chain and take exclusive ownership of this mutable copy.
         lock (spareGate) spare = (revision, index, proof);

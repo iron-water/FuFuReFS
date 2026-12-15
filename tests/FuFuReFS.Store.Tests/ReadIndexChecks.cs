@@ -91,6 +91,9 @@ internal static class ReadIndexChecks
     {
         foreach (var id in new[] { tip, parent })
         {
+            // Populate the full-root slot. Replaying a descendant without a read-cache proof must still
+            // verify the actual stored ancestor, even after a replacement with a self-consistent checksum.
+            if (id == parent) store.OpenRead(parent, "a").Dispose();
             string file = Path.Combine(store.Root, "generations", id.Value, "manifest.bin");
             var original = File.ReadAllBytes(file);
             var stamp = File.GetLastWriteTimeUtc(file);
@@ -117,6 +120,7 @@ internal static class ReadIndexChecks
                     System.Text.Json.JsonSerializer.Serialize(zip, node);
                 byte[] bytes = payload.ToArray();
                 File.WriteAllBytes(file, [.. original[..6], .. SHA256.HashData(bytes), .. bytes]);
+                Reject<InvalidDataException>(() => store.Manifest(tip));
                 Reject<InvalidDataException>(() => store.OpenRead(tip, "a").Dispose());
             }
             finally

@@ -94,7 +94,9 @@ public sealed partial class SnapshotStore
         using var stream = File.OpenRead(path);
         var digest = VerifyManifest(stream, upgrading, out legacy);
         proof?.Add(new(id, digest));
-        var seed = proof == null ? null : readView;
+        // Every caller (including a delta loading its storage root) has just verified the file on disk.
+        // Use one snapshot of the cache so a concurrent replacement cannot mix a revision and a digest.
+        var seed = upgrading ? null : readView;
         Revision? r;
         if (seed?.Initial is { } initial && initial.Id == id && digest.AsSpan().SequenceEqual(seed.Chain[0].Digest))
             r = initial;
@@ -201,7 +203,7 @@ public sealed partial class SnapshotStore
     // Staging keeps partial generations invisible. Only explicit history truncation rewrites a published v2 manifest.
     private byte[] Save(Revision revision, string root, CancellationToken ct, ParallelCapture? parallel)
     {
-        var files = revision.Updates.Where(i => i.Owner == revision.Id && i.Path != parallel?.PreparedPath).ToArray();
+        var files = revision.Updates.Where(i => i.Owner == revision.Id && parallel?.Prepared(i) != true).ToArray();
         int workers = Options.CloneOptions.MaxParallelism;
         bool overlap = files.Length >= HashBatchSize && workers >= 4;
         return Stage(revision.Id, stage =>
@@ -209,48 +211,53 @@ public sealed partial class SnapshotStore
             using var meter = parallel?.PreparedPath != null && files.Length == 0 ? null : Measure(StorePhase.Save);
             if (files.Length == 0) return revision;
 
-            // Only this operation can populate the new private staging tree. Sorted siblings normally share a parent.
-            string destination = Path.Combine(stage, "files");
-            string? lastParent = null;
-            foreach (var item in files)
-            {
-                ct.ThrowIfCancellationRequested();
-                string relative = ReFS.CheckedRelative(item.Path);
-                string parent = Path.GetDirectoryName(relative)!;
-                if (parent == lastParent) continue;
-                ReFS.PrivateDirectory(Path.Combine(destination, parent));
-                lastParent = parent;
-            }
-            var options = FileOptions;
-            uint cluster = ReFS.ClusterForTree(root, destination, options.Mode);
-            if (files.Length == 1 || Options.CloneOptions.MaxParallelism == 1)
-            {
-                using var copier = new ReFS.ManifestCopyWorker(cluster, options);
-                var worker = meter == null ? null : new FileMeter();
-                try { foreach (var item in files) SaveFile(root, destination, item, copier, worker, ct); }
-                finally { meter?.AddWorker(worker!); }
-                return revision;
-            }
-            try
-            {
-                Parallel.ForEach(files, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = overlap ? workers - 1 : workers },
-                    () => (Copier: new ReFS.ManifestCopyWorker(cluster, options), Meter: meter == null ? null : new FileMeter()),
-                    (item, _, worker) =>
-                    {
-                        SaveFile(root, destination, item, worker.Copier, worker.Meter, ct);
-                        return worker;
-                    }, worker =>
-                    {
-                        worker.Copier.Dispose();
-                        meter?.AddWorker(worker.Meter!);
-                    });
-            }
-            catch (AggregateException error) when (error.InnerExceptions.Count == 1)
-            {
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
-            }
+            SaveFiles(root, stage, files, overlap ? workers - 1 : workers, meter, ct);
             return revision;
         }, ct, parallel, overlap ? revision : null) ?? throw new InvalidOperationException("Checkpoint did not produce a manifest.");
+    }
+
+    private void SaveFiles(string root, string stage, Item[] files, int workers, PhaseMeter? meter, CancellationToken ct)
+    {
+        // Only this operation can populate the new private staging tree. Sorted siblings normally share a parent.
+        string destination = Path.Combine(stage, "files");
+        string? lastParent = null;
+        foreach (var item in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            string relative = ReFS.CheckedRelative(item.Path);
+            string parent = Path.GetDirectoryName(relative)!;
+            if (parent == lastParent) continue;
+            ReFS.PrivateDirectory(Path.Combine(destination, parent));
+            lastParent = parent;
+        }
+        var options = FileOptions;
+        uint cluster = ReFS.ClusterForTree(root, destination, options.Mode);
+        if (files.Length == 1 || workers == 1)
+        {
+            using var copier = new ReFS.ManifestCopyWorker(cluster, options);
+            var worker = meter == null ? null : new FileMeter();
+            try { foreach (var item in files) SaveFile(root, destination, item, copier, worker, ct); }
+            finally { meter?.AddWorker(worker!); }
+            return;
+        }
+        try
+        {
+            Parallel.ForEach(files, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = workers },
+                () => (Copier: new ReFS.ManifestCopyWorker(cluster, options), Meter: meter == null ? null : new FileMeter()),
+                (item, _, worker) =>
+                {
+                    SaveFile(root, destination, item, worker.Copier, worker.Meter, ct);
+                    return worker;
+                }, worker =>
+                {
+                    worker.Copier.Dispose();
+                    meter?.AddWorker(worker.Meter!);
+                });
+        }
+        catch (AggregateException error) when (error.InnerExceptions.Count == 1)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
+        }
     }
 
     private const int SmallHashLimit = 64 * 1024;

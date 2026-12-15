@@ -4,6 +4,12 @@
 
 [冷分叉和大文件回读](results/2026-12-15-next/README.md) · [轮换、并行校验和新一轮对照](results/2026-12-15-parity/README.md)
 
+## 2026-12-16 Windows 重测
+
+[完整结果及局限](results/2026-12-16-import/README.md) · [复用相同对端的逐项变化](results/2026-12-16-import/parity.csv) · [首次导入对照](results/2026-12-16-import/init-control.csv)
+
+沿用第八轮 LayerFS 数据，重新测量 Windows 全部项目。8/27 较快，完整工作区比 1.461；导入 2/3 较快，比值 0.933。交错组中千文件结果波动明显，万文件导入改善但仍落后。该组不能代替双端同时期采样。
+
 ## 2026-12-15 第八轮
 
 [默认结果与失败项](results/2026-12-15-parity08/README.md) · [逐项变化](results/2026-12-15-parity08/parity.csv) · [同一驱动交错](results/2026-12-15-parity08/control.csv) · [显式预读](results/2026-12-15-parity08/read-ahead.csv)
@@ -96,7 +102,7 @@ try {
 
 `PAIR_READ_AHEAD_BYTES` 是单次直接 `Fork` 共享的同步预读字节上限，非负十进制整数，未设置或 `0` 表示关闭。只对已克隆至少 8 MiB 且整个文件能放入剩余预算的目标生效。文件间的选择顺序未指定。费用包含在打开中；配合 `PAIR_TIMINGS=1` 查看 `Apply.read_ahead_bytes`，该数不计入哈希或复制。续跑要求 `read_ahead_budget` 一致，历史缺失值按 0 处理。对照默认配置前清除该变量。
 
-`wall_ms` 是阶段调用的墙钟时间之和。`ReserveCopies`、`Preflight`、`CopyFiles` 嵌套在 `Apply` 内；单个大文件增量提交时 `Save` 可能与 `Scan` 重叠，批量复制时 `Save` 也可能与 `PublishManifest` 的清单编码和刷盘重叠。不得把这些阶段直接加总。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。
+`wall_ms` 是阶段调用的墙钟时间之和。`ReserveCopies`、`Preflight`、`CopyFiles` 嵌套在 `Apply` 内；单个大文件增量提交、带日志的首次批量导入时 `Save` 可能与 `Scan` 重叠（导入中的各批次和发布前日志复核分别计为 `Save` 调用），批量复制时 `Save` 也可能与 `PublishManifest` 的清单编码和刷盘重叠。不得把这些阶段直接加总。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。
 
 ### 测量分叉与首次提交
 
