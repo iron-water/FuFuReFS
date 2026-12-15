@@ -1,0 +1,25 @@
+round,metric,scope,n,layer_ms,fufu_ms,ratio
+1,total_geomean,paired complete workspaces,26,,,1.45093735298393
+1,lifecycle_geomean,paired complete workspaces,26,,,1.13482208681231
+1,import_geomean,init operation,3,,,1.10526457390546
+1,FR1,direct read,1,6.625131,2.4812,0.374513349245472
+1,W2_first_commit,cycle 1,1,20.214448,39.1656,1.93750529324372
+1,W2_commit_median,cycles 2..20,19,17.140265,11.724,0.684003427018194
+1,W2_exec_commit_median,cycles 2..20,19,32.479744,86.347,2.65848770236613
+1,W2_lifecycle,total minus exec,1,448.780667,2106.7916,4.69447940813368
+2,total_geomean,paired complete workspaces,26,,,1.76834150469509
+2,lifecycle_geomean,paired complete workspaces,26,,,1.45056015537275
+2,import_geomean,init operation,3,,,0.627936759747984
+2,FR1,direct read,1,7.502339,2.3751,0.316581268854953
+2,W2_first_commit,cycle 1,1,21.292284,15.7319,0.738854507106894
+2,W2_commit_median,cycles 2..20,19,17.844547,10.9039,0.611049414703551
+2,W2_exec_commit_median,cycles 2..20,19,34.698151,82.3941,2.37459627171488
+2,W2_lifecycle,total minus exec,1,478.072511,2111.1746,4.41601336915186
+3,total_geomean,paired complete workspaces,26,,,1.45099666351251
+3,lifecycle_geomean,paired complete workspaces,26,,,1.07021330963595
+3,import_geomean,init operation,3,,,0.91782807574183
+3,FR1,direct read,1,6.501359,2.6634,0.409668193988365
+3,W2_first_commit,cycle 1,1,21.09815,13.6492,0.646938238660736
+3,W2_commit_median,cycles 2..20,19,16.823718,11.152,0.662873688206138
+3,W2_exec_commit_median,cycles 2..20,19,32.292949,89.1993,2.76219121393961
+3,W2_lifecycle,total minus exec,1,448.281005,2208.0105,4.92550537580775

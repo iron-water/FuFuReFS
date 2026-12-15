@@ -41,7 +41,7 @@ python -B benchmarks/LayerPair/parity.py "$results/2026-12-15-next/delivery" "$r
 
 ## 口径
 
-本机运行使用 `layerfs` 主仓 `e581188f7756ead42b17369b010eaa0e7478a91a` 的 `layerfs-project` Rust 例程 `benchmark_init`。三个输入分别使用全新数据库。FuFuReFS 对每组启动一个新的 .NET 8 进程，`Open` 和 `Initialize` 分段计时。`native.py` 为本轮生成与验证步骤的便携复现入口。它用 `quick_check` 检查密封库，再在独立副本上运行主仓的 `verify_namespace`。该工具检查全部路径和历史根，按 `stride64-size-log2-endpoints-v1` 抽样校验文件长度、内容和元数据。`init.csv` 中的 `layer_sampled_files` 是实际抽样文件数。树内每个文件的内容为 `SHAKE256(ASCII("fufu-layer-pair-v1:" + i))` 的前 1,024 或 8,192 字节。路径为 `tree/d{目录序号:04d}/f{文件序号:06d}.dat`，每目录 100 个，mtime 固定到 Unix 时间 1700000000。摘要按相对路径顺序，逐文件累加路径 UTF-8、换行和内容 SHA-256 的 32 字节，再取 SHA-256。
+本机运行使用 `layerfs` 主仓 `e581188f7756ead42b17369b010eaa0e7478a91a` 的 `layerfs-project` Rust 例程 `benchmark_init`。三个输入分别使用全新数据库。FuFuReFS 对每组启动一个新的 .NET 进程，`Open` 和 `Initialize` 分段计时。归档数据使用 .NET 8，当前项目以 .NET 11 为目标。`native.py` 为本轮生成与验证步骤的便携复现入口。它用 `quick_check` 检查密封库，再在独立副本上运行主仓的 `verify_namespace`。该工具检查全部路径和历史根，按 `stride64-size-log2-endpoints-v1` 抽样校验文件长度、内容和元数据。`init.csv` 中的 `layer_sampled_files` 是实际抽样文件数。树内每个文件的内容为 `SHAKE256(ASCII("fufu-layer-pair-v1:" + i))` 的前 1,024 或 8,192 字节。路径为 `tree/d{目录序号:04d}/f{文件序号:06d}.dat`，每目录 100 个，mtime 固定到 Unix 时间 1700000000。摘要按相对路径顺序，逐文件累加路径 UTF-8、换行和内容 SHA-256 的 32 字节，再取 SHA-256。
 
 工作区用例来自 `Ephemeral-AI-Lab/layerfs-benchmark` 的 `adfa4f4027644c7d336fa33dd5e5486ccd0560dd`。`fixtures.py` 引用其 `shared/src/generators.py` 和 6 个 `cases.py`。生成 8 棵树，共 41,005 个文件、387,233,753 字节。两端使用相同输入内容和相对路径。传输归档统一 mtime 为 0，Linux 端使用生成时的时间。校验包括每条相对路径、目录类型与文件全部字节，不比较平台元数据。用例树的 SHA-256 输入按相对路径字典序组成，目录为 `D 路径\n`，文件为 `F 路径\n` 紧跟原始 32 字节内容摘要。所有相对路径统一 `/` 分隔。工作区两端都验证主分支指针，另将修改分支的内容与独立预期摘要核对。FR1 使用相同文件的逐字节校验。
 
@@ -120,7 +120,7 @@ try {
 
 ## 在相同检出上复现一轮
 
-使用具备 WSL2、可用的主机 FUSE 和已有 ReFS 数据卷的 Windows 主机。仅在独立目录运行。先准备匹配版本的可信源码、Rust 离线依赖、Python 3.10 或以上版本、OpenSSL、Git Bash 和 .NET 8。命令在 FuFuReFS 仓库根的 PowerShell 7 中执行。以下示例在缺少本地副本时下载 `Ephemeral-AI-Lab/layerfs-benchmark` 的 `adfa4f402` 源码归档。也可将 `$archive` 指向事先下载的同一份压缩包。代码会执行所选套件提供的命令，输入计划摘要在两个客户端中均有校验。
+使用具备 WSL2、可用的主机 FUSE 和已有 ReFS 数据卷的 Windows 主机。仅在独立目录运行。先准备匹配版本的可信源码、Rust 离线依赖、Python 3.10 或以上版本、OpenSSL、Git Bash 和 .NET 11 SDK。命令在 FuFuReFS 仓库根的 PowerShell 7 中执行。以下示例在缺少本地副本时下载 `Ephemeral-AI-Lab/layerfs-benchmark` 的 `adfa4f402` 源码归档。也可将 `$archive` 指向事先下载的同一份压缩包。代码会执行所选套件提供的命令，输入计划摘要在两个客户端中均有校验。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -177,3 +177,40 @@ python.exe -B benchmarks/LayerPair/summarize.py $raw "$raw/results"
 | `fixtures.tar` | `032dfe01065bd00447cd1d0acc2885c7b7d91c6e75fa7790f5b44cf6364ff2d9` |
 
 上游有效回执包含 27 次独立建库，26 次挂载及卸载，45 次命令与提交，26 次导出，以及 1 次免挂载读取。回收阶段有 16 次 `InUse`，上游清理函数等主机 daemon 退出后，全部 27 个库成功移除。计时阶段未重试。Windows 第一个用例结束后，第二个用例的准备被宿主中断，保留第一份已验证结果，以新进程从未测行继续。`summarize.py` 同时支持 `fufu.jsonl` 和本次的 `first.jsonl` 加 `next.jsonl`。
+
+## 附加实验（不改变原始 27 项）
+
+沿用上面的固定版本、临时目录、导入和工作区初始化步骤。以下示例在清理之前执行，`$raw` 是当前轮次目录，`$base` 为它的父目录。确保 `PAIR_CASES`、`PAIR_COMPLETED`、`PAIR_TIMINGS`、`PAIR_FR1_PROBE`、`PAIR_READ_AHEAD_BYTES`、`PAIR_READ_CACHE` 均未设置。每组另用全新输出位置，正式测量不要并行运行。
+
+```powershell
+$base = Split-Path -Parent $raw
+$env:PAIR_BASH = 'C:\Program Files\Git\bin\bash.exe'
+$env:PAIR_PWSH = (Get-Command pwsh.exe).Source
+dotnet $dll shell-cost $r 24 > "$base/startups-final.jsonl"
+dotnet $dll workspace-pwsh $r "$r/fixtures" "$raw/exchange/plan.json" > "$base/pwsh.jsonl"
+foreach ($i in 2..5) {
+    $order = if ($i % 2) { 'pwsh','bash' } else { 'bash','pwsh' }
+    foreach ($shell in $order) { dotnet $dll "loop-$shell" $r "$r/fixtures" "$raw/exchange/plan.json" > "$base/loop-$shell-$i.jsonl" }
+}
+wsl.exe -d $dist -- python3 -B "$code/native.py" "$linux/build/release/examples/benchmark_init" "$linux/extra" "$share/extra" --extended
+New-Item -ItemType Directory "$r/extra" | Out-Null
+tar.exe -xf "$raw/extra/inputs.tar" -C "$r/extra"
+foreach ($g in 'empty-files','bytes64','tail4095','block4096','tail4097','block64k','mib1','mib32','mib100','flat','deep','duplicate1','duplicate1000','wide50k') {
+    $env:PAIR_INPUT_SHA256 = (Get-Content "$raw/extra/verify_$g.json" -Raw | ConvertFrom-Json).input_sha256
+    dotnet $dll init-extra $r "$r/extra" $g > "$raw/extra/ff-$g.json"
+}
+Remove-Item Env:PAIR_INPUT_SHA256
+$extra = (New-Item -ItemType Directory "$base/extended").FullName
+$exchange = (wsl.exe -d $dist --cd $extra -- pwd).Trim()
+wsl.exe -d $dist -- python3 -B "$code/extended.py" create "$linux/fixtures" "$exchange/plan.json"
+dotnet $dll workspace-extra $r "$r/fixtures" "$extra/plan.json" > "$extra/fufu.jsonl"
+wsl.exe -d $dist -- python3 -B "$code/layer_host.py" --extended --suite $suite --cli "$linux/build/release/layerfs" --fixtures "$linux/fixtures" --plan "$exchange/plan.json" --out "$linux/extrahost"
+wsl.exe -d $dist --cd "$linux/extrahost" -- cp calls.jsonl layer.jsonl cleanup.txt $exchange
+python.exe -B benchmarks/LayerPair/extended.py compare $extra "$base/extended.csv"
+# compare.py expects the first ordinary paired run under $base/pair
+python.exe -B benchmarks/PerformanceMatrix/compare.py $base "$base/diagnostics"
+```
+
+`workspace-pwsh` 只转换 20 项有可核验写入结果的用例，使用 `pwsh.exe -NoLogo -NoProfile -NonInteractive`。保留每条命令独立进程、工作区、逐轮检查点与发布，验收同一内容摘要。PowerShell 的 .NET 文件操作和 Git Bash 的 Unix 工具并非同一实现，不能把差额一概归因于 shell 启动。`loop-*` 仅用于固定 W2，第一次计入启动、最后一次计入退出，中间必须收到写入完成确认才做检查点。不会跨工作区维持进程。`shell-cost` 每轮轮换两者，测空命令和相同 `python.exe -I -S -c 'print(7301)'`，不从正式工作量扣除。
+
+`extended.py` 以独立普通目录生成预期结果，两个驱动另行固定命令计划 SHA-256。新增 26 项统一使用 `python3 -I -S`，文件读取类命令写出结果摘要或统计量，计入提交。上游命名、宿主挂载、准备、导出与清理口径沿用原驱动。`native.py --extended` 的 14 组导入不混入原三组，Linux 校验器核对命名空间并抽样内容，Windows 重开后读取全部内容。详见[实测与重放说明](../PerformanceMatrix/README.md)。

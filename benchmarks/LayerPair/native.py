@@ -12,6 +12,12 @@ import tarfile
 import tempfile
 
 GROUPS = [('tiny1k', 1000, 1024), ('block1k', 1000, 8192), ('tiny10k', 10000, 1024)]
+# Extra imports are independent of the fixed 27 cases and three reference imports.
+EXTENDED = [('empty-files', 1000, 0), ('bytes64', 1000, 64), ('tail4095', 1000, 4095),
+            ('block4096', 1000, 4096), ('tail4097', 1000, 4097), ('block64k', 500, 65536),
+            ('mib1', 32, 1 << 20), ('mib32', 2, 32 << 20), ('mib100', 1, 100 << 20),
+            ('flat', 10000, 1024), ('deep', 1000, 1024), ('duplicate1', 10000, 1024),
+            ('duplicate1000', 10000, 1024), ('wide50k', 50000, 64)]
 
 
 def verify(exe, tree, db, receipt, output):
@@ -54,23 +60,28 @@ def main():
     cli.add_argument('exe', type=Path)
     cli.add_argument('local', type=Path, help='New ext4 scratch directory')
     cli.add_argument('native', type=Path, help='New output directory visible from Windows')
+    cli.add_argument('--extended', action='store_true')
     args = cli.parse_args()
+    groups = EXTENDED if args.extended else GROUPS
     exe = args.exe.resolve(strict=True)
     local = args.local.resolve()
     local.mkdir(mode=0o700)
     args.native.mkdir(parents=True)
-    for name, count, size in GROUPS:
+    for name, count, size in groups:
         tree = local / name
         for i in range(count):
-            path = tree / f'tree/d{i // 100:04d}/f{i:06d}.dat'
+            folder = 'tree' if name == 'flat' else 'tree/' + 'd/' * 50 if name == 'deep' else f'tree/d{i // 100:04d}'
+            path = tree / folder / f'f{i:06d}.dat'
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(hashlib.shake_256(f'fufu-layer-pair-v1:{i}'.encode()).digest(size))
+            key = i % int(name[9:]) if name.startswith('duplicate') else i
+            path.write_bytes(hashlib.shake_256(f'fufu-layer-pair-v1:{key}'.encode()).digest(size))
         for path in [tree, *tree.rglob('*')]:
             os.utime(path, (1700000000, 1700000000))
-    with tarfile.open(args.native / 'inputs.tar', 'w', format=tarfile.USTAR_FORMAT) as tar:
-        for name, _, _ in GROUPS:
+    fmt = tarfile.PAX_FORMAT if args.extended else tarfile.USTAR_FORMAT
+    with tarfile.open(args.native / 'inputs.tar', 'w', format=fmt) as tar:
+        for name, _, _ in groups:
             tar.add(local / name, arcname=name)
-    for name, count, _ in GROUPS:
+    for name, count, _ in groups:
         db = local / (name + '.db')
         tree = local / name
         with (args.native / f'run_{name}.stderr.txt').open('wb') as log:
@@ -82,7 +93,8 @@ def main():
             integrity = conn.execute('PRAGMA quick_check').fetchall()
         finally:
             conn.close()
-        if integrity != [('ok',)] or data['entries'] != count + count // 100 + 2 or data['status'] != 'COMPLETE':
+        directories = 2 if name == 'flat' else 52 if name == 'deep' else (count + 99) // 100 + 2
+        if integrity != [('ok',)] or data['entries'] != count + directories or data['status'] != 'COMPLETE':
             raise ValueError(name)
         report = verify(exe.with_name('verify_namespace'), tree, db, data, args.native / f'verify_{name}.json')
         print(name, data['operation_ns'] / 1e6, 'ms', report['input_sha256'])

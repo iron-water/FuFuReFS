@@ -1,0 +1,285 @@
+id,r,section,name,Calls,ms,hash_ms,HashedBytes,ClonedBytes,CopiedBytes,FallbackCount,JournalRecords,LastFallbackReason
+66,-1,setup,Scan,1,58.5093,156.2434,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+66,-1,setup,Save,1,275.2825,30.5396,1024000,0,1024000,0,0,
+66,-1,setup,PublishManifest,1,93.5798,0,0,0,0,0,0,
+66,0,write,Scan,1,39.0305,140.4931,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+66,0,write,Save,1,0.0009,0,0,0,0,0,0,
+66,0,write,PublishManifest,1,22.4363,0,0,0,0,0,0,
+66,1,write,Scan,1,35.391,129.7023,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+66,1,write,Save,1,0.0007,0,0,0,0,0,0,
+66,1,write,PublishManifest,1,12.6886,0,0,0,0,0,0,
+66,2,write,Scan,1,49.4916,214.3428,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+66,2,write,Save,1,0.0008,0,0,0,0,0,0,
+66,2,write,PublishManifest,1,13.9535,0,0,0,0,0,0,
+66,3,write,Scan,1,45.0032,191.0576,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+66,3,write,Save,1,0.001,0,0,0,0,0,0,
+66,3,write,PublishManifest,1,12.7596,0,0,0,0,0,0,
+66,4,write,Scan,1,44.1417,184.9116,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+66,4,write,Save,1,0.0011,0,0,0,0,0,0,
+66,4,write,PublishManifest,1,13.0642,0,0,0,0,0,0,
+66,5,write,Scan,1,39.8904,162.7985,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+66,5,write,Save,1,0.001,0,0,0,0,0,0,
+66,5,write,PublishManifest,1,12.8442,0,0,0,0,0,0,
+66,-1,phases,LoadIndex,1,38.3061,0,0,0,0,0,0,
+66,-1,phases,ReserveCopies,1,0.949,0,0,0,0,0,0,
+66,-1,phases,CopyFiles,1,227.7923,0,0,0,0,0,0,
+66,-1,phases,Apply,1,256.4294,0,0,0,1024000,0,0,
+66,-1,phases,WriteBinding,1,10.6599,0,0,0,0,0,0,
+67,-1,setup,Scan,1,64.1271,176.8468,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+67,-1,setup,Save,1,278.2084,32.8068,1024000,0,1024000,0,0,
+67,-1,setup,PublishManifest,1,95.8121,0,0,0,0,0,0,
+67,0,write,Scan,1,36.8901,117.3813,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+67,0,write,Save,1,10.7894,0.0302,1024,0,1024,0,0,
+67,0,write,PublishManifest,1,16.254,0,0,0,0,0,0,
+67,1,write,Scan,1,47.6381,192.8492,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+67,1,write,Save,1,9.0564,0.0244,1024,0,1024,0,0,
+67,1,write,PublishManifest,1,8.7541,0,0,0,0,0,0,
+67,2,write,Scan,1,42.1277,165.7831,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+67,2,write,Save,1,9.9065,0.0362,1024,0,1024,0,0,
+67,2,write,PublishManifest,1,23.4112,0,0,0,0,0,0,
+67,3,write,Scan,1,42.994,179.6206,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+67,3,write,Save,1,10.9434,0.0433,1024,0,1024,0,0,
+67,3,write,PublishManifest,1,13.7514,0,0,0,0,0,0,
+67,4,write,Scan,1,43.4012,172.0453,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+67,4,write,Save,1,10.4465,0.0452,1024,0,1024,0,0,
+67,4,write,PublishManifest,1,12.8436,0,0,0,0,0,0,
+67,5,write,Scan,1,43.455,161.931,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+67,5,write,Save,1,10.3813,0.0419,1024,0,1024,0,0,
+67,5,write,PublishManifest,1,12.7337,0,0,0,0,0,0,
+67,-1,phases,LoadIndex,1,36.2631,0,0,0,0,0,0,
+67,-1,phases,ReserveCopies,1,0.7061,0,0,0,0,0,0,
+67,-1,phases,CopyFiles,1,212.7921,0,0,0,0,0,0,
+67,-1,phases,Apply,1,233.9562,0,0,0,1024000,0,0,
+67,-1,phases,WriteBinding,1,11.8257,0,0,0,0,0,0,
+68,-1,setup,Scan,1,55.3455,139.3479,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+68,-1,setup,Save,1,263.5268,31.0161,1024000,0,1024000,0,0,
+68,-1,setup,PublishManifest,1,76.7822,0,0,0,0,0,0,
+68,0,write,Scan,1,36.8052,121.9392,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+68,0,write,Save,1,50.0298,0.2678,10240,0,10240,0,0,
+68,0,write,PublishManifest,1,18.1398,0,0,0,0,0,0,
+68,1,write,Scan,1,46.9927,182.182,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+68,1,write,Save,1,53.2341,0.2955,10240,0,10240,0,0,
+68,1,write,PublishManifest,1,11.8438,0,0,0,0,0,0,
+68,2,write,Scan,1,38.3705,163.9133,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+68,2,write,Save,1,44.8851,0.2768,10240,0,10240,0,0,
+68,2,write,PublishManifest,1,33.7508,0,0,0,0,0,0,
+68,3,write,Scan,1,41.2693,155.7006,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+68,3,write,Save,1,39.2451,0.3108,10240,0,10240,0,0,
+68,3,write,PublishManifest,1,10.7216,0,0,0,0,0,0,
+68,4,write,Scan,1,44.495,183.6664,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+68,4,write,Save,1,38.6032,0.2257,10240,0,10240,0,0,
+68,4,write,PublishManifest,1,10.9549,0,0,0,0,0,0,
+68,5,write,Scan,1,40.7407,156.0372,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+68,5,write,Save,1,39.5111,0.2223,10240,0,10240,0,0,
+68,5,write,PublishManifest,1,10.9124,0,0,0,0,0,0,
+68,-1,phases,LoadIndex,1,34.3625,0,0,0,0,0,0,
+68,-1,phases,ReserveCopies,1,0.5804,0,0,0,0,0,0,
+68,-1,phases,CopyFiles,1,213.5112,0,0,0,0,0,0,
+68,-1,phases,Apply,1,241.8701,0,0,0,1024000,0,0,
+68,-1,phases,WriteBinding,1,11.1061,0,0,0,0,0,0,
+69,-1,setup,Scan,1,61.0506,162.8915,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+69,-1,setup,Save,1,301.0112,35.0859,1024000,0,1024000,0,0,
+69,-1,setup,PublishManifest,1,101.3731,0,0,0,0,0,0,
+69,0,write,Scan,1,42.1323,166.6414,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+69,0,write,Save,1,68.2041,2.7887,102400,0,102400,0,0,
+69,0,write,PublishManifest,1,19.3034,0,0,0,0,0,0,
+69,1,write,Scan,1,48.8263,197.1863,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+69,1,write,Save,1,67.1408,2.8076,102400,0,102400,0,0,
+69,1,write,PublishManifest,1,13.0234,0,0,0,0,0,0,
+69,2,write,Scan,1,44.2642,186.0086,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+69,2,write,Save,1,66.622,2.7617,102400,0,102400,0,0,
+69,2,write,PublishManifest,1,11.0999,0,0,0,0,0,0,
+69,3,write,Scan,1,39.9533,161.2248,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+69,3,write,Save,1,69.9368,2.9649,102400,0,102400,0,0,
+69,3,write,PublishManifest,1,14.5399,0,0,0,0,0,0,
+69,4,write,Scan,1,41.5946,172.367,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+69,4,write,Save,1,67.4947,2.5627,102400,0,102400,0,0,
+69,4,write,PublishManifest,1,12.8385,0,0,0,0,0,0,
+69,5,write,Scan,1,44.7321,177.6887,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+69,5,write,Save,1,73.8526,2.9309,102400,0,102400,0,0,
+69,5,write,PublishManifest,1,14.3814,0,0,0,0,0,0,
+69,-1,phases,LoadIndex,1,37.3255,0,0,0,0,0,0,
+69,-1,phases,ReserveCopies,1,0.907,0,0,0,0,0,0,
+69,-1,phases,CopyFiles,1,223.769,0,0,0,0,0,0,
+69,-1,phases,Apply,1,258.8065,0,0,0,1024000,0,0,
+69,-1,phases,WriteBinding,1,11.9512,0,0,0,0,0,0,
+70,-1,setup,Scan,1,63.4378,184.4654,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+70,-1,setup,Save,1,293.5507,31.9065,1024000,0,1024000,0,0,
+70,-1,setup,PublishManifest,1,94.217,0,0,0,0,0,0,
+70,0,write,Scan,1,41.3096,169.5667,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+70,0,write,Save,1,148.9874,12.3635,512000,0,512000,0,0,
+70,0,write,PublishManifest,1,23.2842,0,0,0,0,0,0,
+70,1,write,Scan,1,42.9504,160.2834,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+70,1,write,Save,1,164.728,12.5738,512000,0,512000,0,0,
+70,1,write,PublishManifest,1,41.8365,0,0,0,0,0,0,
+70,2,write,Scan,1,44.4171,176.0646,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+70,2,write,Save,1,170.397,12.8407,512000,0,512000,0,0,
+70,2,write,PublishManifest,1,33.6958,0,0,0,0,0,0,
+70,3,write,Scan,1,39.1695,151.4222,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+70,3,write,Save,1,168.618,11.8817,512000,0,512000,0,0,
+70,3,write,PublishManifest,1,22.0794,0,0,0,0,0,0,
+70,4,write,Scan,1,41.6611,181.3526,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+70,4,write,Save,1,171.585,11.2469,512000,0,512000,0,0,
+70,4,write,PublishManifest,1,28.63,0,0,0,0,0,0,
+70,5,write,Scan,1,40.0711,154.39,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+70,5,write,Save,1,231.9278,12.3135,512000,0,512000,0,0,
+70,5,write,PublishManifest,1,38.0442,0,0,0,0,0,0,
+70,-1,phases,LoadIndex,1,36.395,0,0,0,0,0,0,
+70,-1,phases,ReserveCopies,1,0.8464,0,0,0,0,0,0,
+70,-1,phases,CopyFiles,1,506.3049,0,0,0,0,0,0,
+70,-1,phases,Apply,1,536.5904,0,0,0,1024000,0,0,
+70,-1,phases,WriteBinding,1,187.4879,0,0,0,0,0,0,
+71,-1,setup,Scan,1,63.5768,183.2007,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+71,-1,setup,Save,1,305.4964,33.3969,1024000,0,1024000,0,0,
+71,-1,setup,PublishManifest,1,94.4856,0,0,0,0,0,0,
+71,0,write,Scan,1,40.8885,133.1182,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+71,0,write,Save,1,253.6862,26.7032,1024000,0,1024000,0,0,
+71,0,write,PublishManifest,1,44.281,0,0,0,0,0,0,
+71,1,write,Scan,1,34.1368,121.844,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+71,1,write,Save,1,251.0672,20.8617,1024000,0,1024000,0,0,
+71,1,write,PublishManifest,1,43.2345,0,0,0,0,0,0,
+71,2,write,Scan,1,31.5692,120.4055,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+71,2,write,Save,1,249.0155,20.6527,1024000,0,1024000,0,0,
+71,2,write,PublishManifest,1,41.431,0,0,0,0,0,0,
+71,3,write,Scan,1,39.7114,169.3003,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+71,3,write,Save,1,302.2309,21.1123,1024000,0,1024000,0,0,
+71,3,write,PublishManifest,1,17.5754,0,0,0,0,0,0,
+71,4,write,Scan,1,38.9811,151.5025,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+71,4,write,Save,1,308.8608,22.8311,1024000,0,1024000,0,0,
+71,4,write,PublishManifest,1,40.3196,0,0,0,0,0,0,
+71,5,write,Scan,1,44.601,156.8152,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+71,5,write,Save,1,283.4979,23.7525,1024000,0,1024000,0,0,
+71,5,write,PublishManifest,1,24.1752,0,0,0,0,0,0,
+71,-1,phases,LoadIndex,1,39.3071,0,0,0,0,0,0,
+71,-1,phases,ReserveCopies,1,0.9461,0,0,0,0,0,0,
+71,-1,phases,CopyFiles,1,742.7205,0,0,0,0,0,0,
+71,-1,phases,Apply,1,772.5788,0,0,0,1024000,0,0,
+71,-1,phases,WriteBinding,1,21.3035,0,0,0,0,0,0,
+72,-1,setup,Scan,1,79.1536,171.175,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,-1,setup,Save,1,541.4685,30.4679,1024000,0,1024000,0,0,
+72,-1,setup,PublishManifest,1,97.8403,0,0,0,0,0,0,
+72,0,write,Scan,1,52.2439,134.8874,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,0,write,Save,1,10.734,0.0375,1024,0,1024,0,0,
+72,0,write,PublishManifest,1,20.8968,0,0,0,0,0,0,
+72,1,write,Scan,1,69.5379,213.4897,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,1,write,Save,1,14.4566,0.0378,1024,0,1024,0,0,
+72,1,write,PublishManifest,1,14.0257,0,0,0,0,0,0,
+72,2,write,Scan,1,64.7461,185.3672,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,2,write,Save,1,12.8053,0.0226,1024,0,1024,0,0,
+72,2,write,PublishManifest,1,9.9508,0,0,0,0,0,0,
+72,3,write,Scan,1,62.1296,176.3662,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,3,write,Save,1,13.8704,0.0367,1024,0,1024,0,0,
+72,3,write,PublishManifest,1,9.8509,0,0,0,0,0,0,
+72,4,write,Scan,1,61.813,174.8091,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,4,write,Save,1,13.213,0.0347,1024,0,1024,0,0,
+72,4,write,PublishManifest,1,10.0782,0,0,0,0,0,0,
+72,5,write,Scan,1,63.9289,188.036,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,5,write,Save,1,9.0739,0.0348,1024,0,1024,0,0,
+72,5,write,PublishManifest,1,14.3796,0,0,0,0,0,0,
+72,6,write,Scan,1,60.2927,157.3295,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,6,write,Save,1,13.9295,0.0342,1024,0,1024,0,0,
+72,6,write,PublishManifest,1,17.5961,0,0,0,0,0,0,
+72,7,write,Scan,1,66.3719,189.4716,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,7,write,Save,1,15.3432,0.0331,1024,0,1024,0,0,
+72,7,write,PublishManifest,1,12.6279,0,0,0,0,0,0,
+72,8,write,Scan,1,76.2759,220.5504,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,8,write,Save,1,15.7456,0.0345,1024,0,1024,0,0,
+72,8,write,PublishManifest,1,18.2318,0,0,0,0,0,0,
+72,9,write,Scan,1,83.3658,186.8589,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,9,write,Save,1,14.6409,0.0356,1024,0,1024,0,0,
+72,9,write,PublishManifest,1,18.2722,0,0,0,0,0,0,
+72,10,write,Scan,1,59.2095,190.2045,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,10,write,Save,1,14.479,0.0325,1024,0,1024,0,0,
+72,10,write,PublishManifest,1,16.9127,0,0,0,0,0,0,
+72,11,write,Scan,1,71.207,236.6124,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,11,write,Save,1,17.7153,0.0331,1024,0,1024,0,0,
+72,11,write,PublishManifest,1,17.4817,0,0,0,0,0,0,
+72,12,write,Scan,1,65.2302,196.8271,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,12,write,Save,1,14.9981,0.0423,1024,0,1024,0,0,
+72,12,write,PublishManifest,1,13.7478,0,0,0,0,0,0,
+72,13,write,Scan,1,61.5055,176.9383,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,13,write,Save,1,16.1086,0.04,1024,0,1024,0,0,
+72,13,write,PublishManifest,1,14.0286,0,0,0,0,0,0,
+72,14,write,Scan,1,58.6518,168.58,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,14,write,Save,1,13.7346,0.0341,1024,0,1024,0,0,
+72,14,write,PublishManifest,1,17.7126,0,0,0,0,0,0,
+72,15,write,Scan,1,65.8691,183.9545,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,15,write,Save,1,15.4137,0.022,1024,0,1024,0,0,
+72,15,write,PublishManifest,1,9.0779,0,0,0,0,0,0,
+72,16,write,Scan,1,62.0778,171.427,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,16,write,Save,1,16.4554,0.0363,1024,0,1024,0,0,
+72,16,write,PublishManifest,1,22.7651,0,0,0,0,0,0,
+72,17,write,Scan,1,67.0753,181.4459,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,17,write,Save,1,13.4651,0.0353,1024,0,1024,0,0,
+72,17,write,PublishManifest,1,13.7908,0,0,0,0,0,0,
+72,18,write,Scan,1,58.5242,158.4175,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,18,write,Save,1,14.3304,0.034,1024,0,1024,0,0,
+72,18,write,PublishManifest,1,17.4182,0,0,0,0,0,0,
+72,19,write,Scan,1,62.0011,169.094,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,19,write,Save,1,14.5922,0.0348,1024,0,1024,0,0,
+72,19,write,PublishManifest,1,17.994,0,0,0,0,0,0,
+72,20,write,Scan,1,68.6555,229.7998,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,20,write,Save,1,14.8844,0.0337,1024,0,1024,0,0,
+72,20,write,PublishManifest,1,17.7779,0,0,0,0,0,0,
+72,21,write,Scan,1,57.5246,171.1861,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,21,write,Save,1,14.8215,0.0339,1024,0,1024,0,0,
+72,21,write,PublishManifest,1,13.1153,0,0,0,0,0,0,
+72,22,write,Scan,1,53.8744,173.8612,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,22,write,Save,1,14.2871,0.0344,1024,0,1024,0,0,
+72,22,write,PublishManifest,1,13.5814,0,0,0,0,0,0,
+72,23,write,Scan,1,61.6922,176.0406,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,23,write,Save,1,14.7831,0.0352,1024,0,1024,0,0,
+72,23,write,PublishManifest,1,13.4965,0,0,0,0,0,0,
+72,24,write,Scan,1,59.9713,184.5209,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,24,write,Save,1,13.6636,0.033,1024,0,1024,0,0,
+72,24,write,PublishManifest,1,24.4252,0,0,0,0,0,0,
+72,25,write,Scan,1,63.4029,174.1446,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,25,write,Save,1,16.4167,0.0352,1024,0,1024,0,0,
+72,25,write,PublishManifest,1,12.6536,0,0,0,0,0,0,
+72,26,write,Scan,1,60.9245,195.8934,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,26,write,Save,1,14.3451,0.0345,1024,0,1024,0,0,
+72,26,write,PublishManifest,1,27.2578,0,0,0,0,0,0,
+72,27,write,Scan,1,59.986,185.4785,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,27,write,Save,1,23.2973,0.0218,1024,0,1024,0,0,
+72,27,write,PublishManifest,1,14.4019,0,0,0,0,0,0,
+72,28,write,Scan,1,60.408,172.7931,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,28,write,Save,1,14.0895,0.0316,1024,0,1024,0,0,
+72,28,write,PublishManifest,1,23.21,0,0,0,0,0,0,
+72,29,write,Scan,1,79.929,248.8602,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,29,write,Save,1,15.4308,0.0317,1024,0,1024,0,0,
+72,29,write,PublishManifest,1,25.1969,0,0,0,0,0,0,
+72,30,write,Scan,1,56.1151,187.2536,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,30,write,Save,1,13.7066,0.0328,1024,0,1024,0,0,
+72,30,write,PublishManifest,1,20.2049,0,0,0,0,0,0,
+72,31,write,Scan,1,56.2584,187.4751,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,31,write,Save,1,15.1857,0.0307,1024,0,1024,0,0,
+72,31,write,PublishManifest,1,18.4164,0,0,0,0,0,0,
+72,32,write,Scan,1,59.0216,175.0295,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,32,write,Save,1,11.1055,0.0204,1024,0,1024,0,0,
+72,32,write,PublishManifest,1,26.5606,0,0,0,0,0,0,
+72,33,write,Scan,1,60.1411,170.1174,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,33,write,Save,1,14.0296,0.0309,1024,0,1024,0,0,
+72,33,write,PublishManifest,1,20.4928,0,0,0,0,0,0,
+72,34,write,Scan,1,61.6652,188.6562,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,34,write,Save,1,13.5687,0.0332,1024,0,1024,0,0,
+72,34,write,PublishManifest,1,22.6042,0,0,0,0,0,0,
+72,35,write,Scan,1,68.1291,224.5731,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,35,write,Save,1,14.503,0.031,1024,0,1024,0,0,
+72,35,write,PublishManifest,1,23.5041,0,0,0,0,0,0,
+72,36,write,Scan,1,59.3773,176.4633,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,36,write,Save,1,12.9445,0.0324,1024,0,1024,0,0,
+72,36,write,PublishManifest,1,30.275,0,0,0,0,0,0,
+72,37,write,Scan,1,52.0807,171.9638,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,37,write,Save,1,13.9515,0.0334,1024,0,1024,0,0,
+72,37,write,PublishManifest,1,26.8412,0,0,0,0,0,0,
+72,38,write,Scan,1,65.3744,218.747,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,38,write,Save,1,29.1883,0.0505,1024,0,1024,0,0,
+72,38,write,PublishManifest,1,14.4486,0,0,0,0,0,0,
+72,39,write,Scan,1,63.5103,195.9841,1024000,0,0,1,0,USN tracking requires a Windows ReFS volume.
+72,39,write,Save,1,14.2315,0.0393,1024,0,1024,0,0,
+72,39,write,PublishManifest,1,16.0082,0,0,0,0,0,0,
+72,-1,phases,LoadIndex,1,41.1484,0,0,0,0,0,0,
+72,-1,phases,ReserveCopies,1,0.9421,0,0,0,0,0,0,
+72,-1,phases,CopyFiles,1,572.7809,0,0,0,0,0,0,
+72,-1,phases,Apply,1,834.7928,0,0,0,1024000,0,0,
+72,-1,phases,WriteBinding,1,15.3194,0,0,0,0,0,0,

@@ -10,6 +10,24 @@ using FuFuReFS.Store;
 
 string? configuredBash = Environment.GetEnvironmentVariable("PAIR_BASH");
 string bash = ResolveBash(configuredBash, Environment.GetEnvironmentVariable("PAIR_BASH_ENTRY"));
+if (args is ["shell-cost", var folder, var count])
+{
+    string pwsh = PowerShellWorkloads.Executable();
+    int repeats = int.Parse(count, CultureInfo.InvariantCulture);
+    if (repeats is < 1 or > 200) throw new ArgumentOutOfRangeException(nameof(count));
+    for (int r = 0; r < repeats; r++)
+    foreach (bool external in new[] { false, true })
+    for (int j = 0; j < 2; j++)
+    {
+        bool ps = (r + j) % 2 == 0;
+        string command = external ? "python.exe -I -S -c 'print(7301)'" : ps ? "$null" : ":";
+        var run = RunShell(ps ? pwsh : bash, Path.GetFullPath(folder), command, 20, ps);
+        if (run.Stdout.Trim() != (external ? "7301" : "") || run.Stderr.Length != 0)
+            throw new InvalidDataException("Unexpected shell output");
+        Console.WriteLine(JsonSerializer.Serialize(new { r, shell = ps ? "pwsh" : "bash", external, ms = run.ElapsedMs, verified = true }));
+    }
+    return 0;
+}
 if (args is ["shell", var cwd])
 {
     // Independent control. Never subtract this from a measured command or warm up a paired run implicitly.
@@ -66,10 +84,13 @@ if (!Directory.Exists(parent) || !Directory.Exists(inputs) || !volume.SupportsBl
     throw new ArgumentException("Both directories must be on the same ReFS volume.");
 Console.Error.WriteLine($"{Environment.OSVersion}, .NET {Environment.Version}, {Environment.ProcessorCount} CPUs, {volume.FileSystem} cluster={volume.ClusterBytes}, dev={volume.IsDevDrive}");
 var json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-if (action == "init")
+if (action is "init" or "init-extra")
 {
     // Same directory, contents and stable timestamps as the Rust example. Start each group in a new process.
-    var expected = selector switch
+    if (action == "init-extra" && (Path.GetFileName(selector) != selector || selector.Length == 0 ||
+        selector.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))) throw new ArgumentException("Invalid group name");
+    var expected = action == "init-extra" ? Environment.GetEnvironmentVariable("PAIR_INPUT_SHA256") ??
+        throw new ArgumentException("Supply PAIR_INPUT_SHA256 from the namespace verifier") : selector switch
     {
         "tiny1k" => "effd7c1a91afbbb9b85f2e67d8a3e9303ac746a954ab25f83468db108aa6c2c6",
         "block1k" => "c7b7fcd1aa5a41d67feeb43dcb7a930d47f622ab8a1e7d88e0e770f927b005c4",
@@ -95,10 +116,22 @@ if (action == "init")
     ReFS.DeleteDirectory(path);
     return 0;
 }
-if (action != "workspace") throw new ArgumentException(action);
+bool session = action is "loop-pwsh" or "loop-bash";
+bool powershell = action is "workspace-pwsh" or "loop-pwsh";
+if (session && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PAIR_COMPLETED")))
+    throw new ArgumentException("A diagnostic session cannot resume the official suite");
+if (powershell)
+{
+    bash = PowerShellWorkloads.Executable();
+    if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PAIR_COMPLETED")))
+        throw new ArgumentException("A diagnostic shell run cannot resume the official suite");
+}
+else if (action is not ("workspace" or "workspace-extra") && !session) throw new ArgumentException(action);
 var plan = File.ReadAllBytes(selector);
 // Only run the fixed, reviewed batch of shell commands. Data files cannot supply arbitrary commands.
-if (Hex(SHA256.HashData(plan)) != "78993b6fbd60b3d7e81a2f9e0767edfdbda573c4498335cf80acee34067e2f69")
+string planDigest = action == "workspace-extra" ? "1eabddb882e2cddf8945455ec49c121b16df7218cdbe6bbb4ad202759b15c27f"
+    : "78993b6fbd60b3d7e81a2f9e0767edfdbda573c4498335cf80acee34067e2f69";
+if (Hex(SHA256.HashData(plan)) != planDigest)
     throw new InvalidDataException("Workload plan differs from the reviewed suite");
 var jobs = JsonSerializer.Deserialize<Workload[]>(plan, json)!;
 if (Environment.GetEnvironmentVariable("PAIR_CASES") is { Length: > 0 } selected)
@@ -109,6 +142,12 @@ if (Environment.GetEnvironmentVariable("PAIR_CASES") is { Length: > 0 } selected
     if (!names.IsSubsetOf(jobs.Select(job => job.Case))) throw new ArgumentException("Unknown PAIR_CASES selection");
     jobs = jobs.Where(job => names.Contains(job.Case)).ToArray();
 }
+if (powershell)
+{
+    jobs = jobs.Where(job => PowerShellWorkloads.Supports(job.Case)).ToArray();
+    if (jobs.Length == 0) throw new ArgumentException("No translated PowerShell cases selected");
+}
+if (session) jobs = [jobs.Single(job => job.Case == "W2")];
 // After a process interruption the caller may supply the already completed, verified prefix.
 if (Environment.GetEnvironmentVariable("PAIR_COMPLETED") is { Length: > 0 } prefix)
 {
@@ -165,12 +204,15 @@ foreach (var job in jobs)
             output.exec_ms = output.commit_ms = 0;
             int cycles = job.Case == "W2" ? 20 : 1;
             long cyclesStart = Stopwatch.GetTimestamp();
+            using var loop = session ? new CycleShell(bash, ws.Root, powershell) : null;
             for (int i = 1; i <= cycles; ++i)
             {
                 var command = job.Case == "W2" ? job.Command.Replace("{i}", i.ToString()) : job.Command;
                 double remaining = cycles == 1 ? job.Budget : job.Budget - Stopwatch.GetElapsedTime(cyclesStart).TotalSeconds;
                 if (remaining <= 0) throw new TimeoutException("Workspace cycle budget expired");
-                var shell = RunShell(bash, ws.Root, command, remaining);
+                if (powershell) command = PowerShellWorkloads.Translate(job, i);
+                var shell = loop == null ? RunShell(bash, ws.Root, command, remaining, powershell)
+                    : loop.Append(i, cycles, cyclesStart, job.Budget);
                 double exec = shell.ElapsedMs;
                 // A pipeline may report success even if find or du failed. The final tree alone cannot prove a read.
                 if (job.Case is "T1" or "T2" or "T3" && !string.IsNullOrWhiteSpace(shell.Stderr))
@@ -220,7 +262,9 @@ foreach (var job in jobs)
         output.reason = error.Message;
         Console.Error.WriteLine($"{job.Case}/{job.Size} preserved {root}: {error}");
     }
-    Console.WriteLine(JsonSerializer.Serialize(output, json));
+    // Diagnostic results have their own envelope. They cannot enter the official pairing by accident.
+    Console.WriteLine(powershell || session ? JsonSerializer.Serialize(new { shell = powershell ? "pwsh" : "bash", session, result = output }, json)
+        : JsonSerializer.Serialize(output, json));
     if (output.verified) ReFS.DeleteDirectory(root);
 }
 return passed ? 0 : 1;
@@ -319,7 +363,7 @@ static void StopShellProcess(Process proc, ProcessJob? job, Task[] drains)
     catch (AggregateException) { } // Preserve the original timeout.
 }
 
-static ShellRun RunShell(string bash, string cwd, string command, double budget)
+static ShellRun RunShell(string bash, string cwd, string command, double budget, bool powershell = false)
 {
     var start = new ProcessStartInfo(bash) { WorkingDirectory = cwd, UseShellExecute = false,
         // Use the existing host console when available. Keep both pipes, a fresh process and a fresh Job.
@@ -331,13 +375,21 @@ static ShellRun RunShell(string bash, string cwd, string command, double budget)
         env.Remove(key);
     foreach (var key in env.Keys.Where(k => k.StartsWith("BASH_FUNC_", StringComparison.OrdinalIgnoreCase)).ToArray())
         env.Remove(key);
-    env["MSYS2_ARG_CONV_EXCL"] = "*";
-    ApplyFastGitBashEnvironment(start);
-    start.ArgumentList.Add("--noprofile");
-    start.ArgumentList.Add("--norc");
-    start.ArgumentList.Add("-c");
-    // Keep the upstream script intact and select installed Python instead of the Windows Store shim.
-    start.ArgumentList.Add("export PATH=/usr/bin:$PATH; python3() { python.exe \"$@\"; }; " + command);
+    if (powershell)
+    {
+        foreach (var arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" }) start.ArgumentList.Add(arg);
+        start.ArgumentList.Add("$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true; " + command);
+    }
+    else
+    {
+        env["MSYS2_ARG_CONV_EXCL"] = "*";
+        ApplyFastGitBashEnvironment(start);
+        start.ArgumentList.Add("--noprofile");
+        start.ArgumentList.Add("--norc");
+        start.ArgumentList.Add("-c");
+        // Keep the upstream script intact and select installed Python instead of the Windows Store shim.
+        start.ArgumentList.Add("export PATH=/usr/bin:$PATH; python3() { python.exe \"$@\"; }; " + command);
+    }
     long t = Stopwatch.GetTimestamp();
     using var proc = Process.Start(start)!;
     using var job = ProcessJob.TryAttach(proc);
@@ -351,10 +403,10 @@ static ShellRun RunShell(string bash, string cwd, string command, double budget)
     if (!exited || !Task.WaitAll(drains, RemainingMs(t, budget)))
     {
         StopShellProcess(proc, job, drains);
-        throw new TimeoutException("Bash workload exceeded its budget");
+        throw new TimeoutException(powershell ? "PowerShell workload exceeded its budget" : "Bash workload exceeded its budget");
     }
     var elapsed = Since(t);
-    if (proc.ExitCode != 0) throw new IOException($"Bash exited {proc.ExitCode}: {stderr.Result}");
+    if (proc.ExitCode != 0) throw new IOException($"{(powershell ? "PowerShell" : "Bash")} exited {proc.ExitCode}: {stderr.Result}");
     job?.Terminate();
     return new ShellRun(elapsed, stdout.Result, stderr.Result);
 }

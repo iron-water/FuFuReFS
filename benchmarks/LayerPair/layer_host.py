@@ -63,11 +63,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('suite', 'cli', 'fixtures', 'plan', 'out'):
         parser.add_argument('--' + key, type=Path, required=True)
+    parser.add_argument('--extended', action='store_true')
     args = parser.parse_args()
-    if hashlib.sha256(args.plan.read_bytes()).hexdigest() != PLAN:
+    expected = '1eabddb882e2cddf8945455ec49c121b16df7218cdbe6bbb4ad202759b15c27f' if args.extended else PLAN
+    data = args.plan.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError('Check the workload plan before running its commands')
-    rows = json.loads(args.plan.read_bytes())
-    if len(rows) != 27:
+    rows = json.loads(data)
+    if len(rows) != (26 if args.extended else 27):
         raise ValueError('Unexpected plan size')
     root = args.out.resolve()
     root.mkdir(mode=0o700)

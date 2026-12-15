@@ -5,6 +5,16 @@ using System.Globalization;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 // Multi-tenant amortization matrix. Everything else in this file stays the single-round probe.
+if (args.Length > 0 && args[0] == "--deferred")
+    return await WorkspaceReuse.Deferred.Run(args[1..]);
+if (args.Length == 5 && args[0] == "--import-side")
+    return WorkspaceReuse.Sharing.ImportSide(args[1..]);
+if (args.Length > 0 && args[0] == "--sharing")
+    return WorkspaceReuse.Sharing.Run(args[1..]);
+if (args.Length > 0 && args[0] == "--pressure")
+    return WorkspaceReuse.Pressure.Run(args[1..]);
+if (args.Length > 0 && args[0] == "--cycles")
+    return await WorkspaceReuse.Cycles.RunAsync(args[1..]);
 if (args.Length > 0 && args[0] == "--repeat")
     return await WorkspaceReuse.Repeat.RunAsync(args[1..]);
 string parent = Path.GetFullPath(args.Single());
