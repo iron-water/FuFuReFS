@@ -2,7 +2,22 @@
 
 历史基线　[27 个用例](results/2026-12-14/paired.csv) · [导入](results/2026-12-14/init.csv) · [W2 逐周期](results/2026-12-14/cycles.csv) · [校验](results/2026-12-14/checks.csv) · [被测代码摘要](results/2026-12-14/sources.csv)
 
-[后续调优与最终双端对照](results/2026-12-15-next/README.md)
+[冷分叉和大文件回读](results/2026-12-15-next/README.md) · [轮换、并行校验和新一轮对照](results/2026-12-15-parity/README.md)
+
+## 2026-12-15 逐项对照
+
+[默认结果](results/2026-12-15-parity/paired.csv) · [前后两轮](results/2026-12-15-parity/parity.csv) · [分阶段](results/2026-12-15-parity/parity-phases.csv) · [W2](results/2026-12-15-parity/parity-w2.csv) · [未完成的首轮](results/2026-12-15-parity/first-attempt.csv)
+
+26 个完整工作区的 FuFuReFS / LayerFS 耗时比几何平均为 **1.412**，去掉命令执行为 **1.064**，3 组独立导入为 **1.187**。含免挂载直读在内，27 项中 FuFuReFS 有 8 项耗时更短。Windows 首轮 E3 命令超时，另从头重跑全部工作区，不从首轮抽取成绩。实测条件、固定驱动交错样本、两项自身退步及未追平项见[本轮报告](results/2026-12-15-parity/README.md)。
+
+复算两轮差距只用 Python 3.10+ 标准库。按顺序传入上轮、本轮和没有这些报表的输出目录：
+
+```powershell
+$results = 'benchmarks/LayerPair/results'
+python -B benchmarks/LayerPair/parity.py "$results/2026-12-15-next/delivery" "$results/2026-12-15-parity" "artifacts/parity-$([guid]::NewGuid())"
+```
+
+脚本按用例名和大小连接两轮的 `paired.csv`、`checks.csv`、`cycles.csv`、`init.csv`，要求同一输入、结果摘要和完整计时。它核对已有表的自洽性，不取代从原始回执运行 `summarize.py`。`gap_ms` 是本轮 FuFuReFS 减 LayerFS；`fufu_delta_ms` 是本轮 FuFuReFS 减上轮 FuFuReFS。`behind`、`behind_both`、`regressed` 分别指本轮较慢、两轮都较慢、本轮比自身上轮慢。即使四舍五入后比值为 1，也按原始时间判断；标记不表示统计显著。
 
 ## 2026-12-15 第二轮
 
@@ -71,7 +86,7 @@ try {
 
 `Scan.hashed_bytes` 是扫描时实际哈希的文件内容。`Save.hashed_bytes` 是新写入暂存文件的复核量。`Apply` 单列替换前验证。`cloned_bytes`、`copied_bytes` 取自每次成功复制的回执，`reference_limit_fallbacks` 记录引用上限回退。`journal_records` 来自卷日志，包含工作区外记录。初次建库或目标身份不匹配导致的全扫也有原因记录。
 
-`wall_ms` 是阶段调用的墙钟时间之和。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。
+`wall_ms` 是阶段调用的墙钟时间之和。`ReserveCopies`、`Preflight`、`CopyFiles` 嵌套在 `Apply` 内；单个大文件增量提交时 `Save` 可能与 `Scan` 重叠。不得把这些阶段直接加总。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。
 
 ### 测量分叉与首次提交
 

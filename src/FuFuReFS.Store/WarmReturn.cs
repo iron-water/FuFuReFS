@@ -57,11 +57,11 @@ public sealed partial class WarmPool
                 EnsureRealDirectory(poolRoot);
                 workspace.MoveToPool(path, ct);
                 moved = true;
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
-                var reset = ResetReturned(initial, path, linked.Token);
+                using var linked = LinkCancellation(ct, out var token);
+                var reset = ResetReturned(initial, path, token);
                 if (reset == null) return false;
-                var result = RollForward(reset.Value, linked.Token);
-                linked.Token.ThrowIfCancellationRequested();
+                var result = RollForward(reset.Value, token);
+                token.ThrowIfCancellationRequested();
                 if (result.Outcome != RollOutcome.Rolled || store.Head(branch) != result.Entry.Baseline) return false;
                 lock (gate)
                 {
@@ -151,10 +151,14 @@ public sealed partial class WarmPool
             ct.ThrowIfCancellationRequested();
             string file = Path.Combine(path, item.Path);
             ReFS.NoLinks(file);
-            if (SnapshotStore.Identity(file) is not Guid id || id == Guid.Empty || id == root) return null;
-            if (ReFS.HashFile(file, ct) != item.Entry.Sha256) throw new InvalidDataException("Restored content mismatch.");
+            using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+            if (Native.TryFileIdentity(input.SafeFileHandle) is not Guid id || id == Guid.Empty || id == root) return null;
+            if (ReFS.HashFile(input, ct, out _) != item.Entry.Sha256) throw new InvalidDataException("Restored content mismatch.");
             tracking.Recycled(item.Path, id);
         }
+        // With no files, Recycled was never called. The returned directory still needs strict adoption,
+        // even when the generation only contains empty directories.
+        if (index.FileCount == 0) tracking = tracking.Advance(path, basis, replace, ct);
         return new WarmEntry(path, initial.Current, index, tracking);
     }
 }

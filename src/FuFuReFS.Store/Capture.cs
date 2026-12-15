@@ -84,14 +84,14 @@ public sealed partial class SnapshotStore
     private readonly record struct PendingFile(string Path, DirectoryIdentities.Entry Info, EntryPolicy Policy,
         Item? Old, Item? Prior);
 
-    private Delta Scan(string root, Revision? previous, DirectoryIndex index, CancellationToken ct)
+    private Delta Scan(string root, Revision? previous, DirectoryIndex index, CancellationToken ct, ParallelCapture? parallel = null)
     {
         using var meter = Measure(StorePhase.Scan);
-        return ScanCore(root, previous, index, ct, meter);
+        return ScanCore(root, previous, index, ct, meter, parallel);
     }
 
     private Delta ScanCore(string root, Revision? previous, DirectoryIndex index, CancellationToken ct,
-        PhaseMeter? meter, string? forceScan = null)
+        PhaseMeter? meter, ParallelCapture? parallel, string? forceScan = null)
     {
         ct.ThrowIfCancellationRequested();
         ReFS.NoLinks(root);
@@ -146,7 +146,7 @@ public sealed partial class SnapshotStore
                 var full = Path.Combine(root, path);
                 var info = new FileInfo(full);
                 if (old.Entry.Kind != EntryKind.File || !info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
-                    Identity(full) != old.Entry.FileId) return ScanCore(root, previous, index, ct, meter, "Entry identity changed.");
+                    Identity(full) != old.Entry.FileId) return ScanCore(root, previous, index, ct, meter, parallel, "Entry identity changed.");
                 Record(path, new(info.Name, info.Attributes, old.Entry.FileId, info.Length, info.LastWriteTimeUtc.Ticks), old.Policy, old);
             }
         }
@@ -164,7 +164,7 @@ public sealed partial class SnapshotStore
                 var policy = PolicyOf(relative);
                 if (policy == EntryPolicy.Exclude) return;
                 index.Items.TryGetValue(relative, out var old);
-                missing.Remove(relative);
+                if (old != null) missing.Remove(relative);
                 if (info.Directory)
                 {
                     if (visit.Recursive || old?.Entry.Kind != EntryKind.Directory || old.Path != relative || old.Entry.FileId != info.Id ||
@@ -198,7 +198,8 @@ public sealed partial class SnapshotStore
                 return;
             }
             Item? prior = old;
-            if (!index.Ambiguous && info.Id is Guid identity && index.Names.TryGetValue(identity, out var source)) prior = index.Items[source];
+            if (!index.Ambiguous && info.Id is Guid identity && old?.Entry.FileId != identity &&
+                index.Names.TryGetValue(identity, out var source)) prior = index.Items[source];
             var file = new PendingFile(path, info, policy, old, prior);
             if (trust && info.Id is Guid key && !frontier.DirtyIds.Contains(key) && prior?.Entry.Kind == EntryKind.File &&
                 prior.Entry.FileId == key && prior.Entry.Length == info.Length && prior.Entry.LastWriteUtcTicks == info.UtcTicks)
@@ -222,11 +223,18 @@ public sealed partial class SnapshotStore
             ct.ThrowIfCancellationRequested();
             string full = Path.Combine(root, file.Path);
             // The directory walk can be a batch behind. Validate the live path again before reading it.
-            ReFS.NoLinks(full);
+            if (!OperatingSystem.IsWindows()) ReFS.NoLinks(full);
             long start = worker == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
-            using var input = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+            using var handle = OperatingSystem.IsWindows() ? Native.OpenStoreFile(Native.LongPath(full)) : null;
+            using var input = handle == null ? new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 1)
+                : new FileStream(handle, FileAccess.Read, 1);
             if (file.Info.Id is Guid expected && Native.TryFileIdentity(input.SafeFileHandle) != expected)
                 throw new IOException("Source replaced during scan: " + file.Path);
+            // A single dirty file cannot use file-level parallelism. Overlap its two required reads.
+            // Structural edits are eligible only when the final batch has just one hash; never nest parallel batches.
+            if (parallel != null && incremental && hashed == 1 && file.Info.Id.HasValue &&
+                file.Info.Length >= 8L * 1024 * 1024 && file.Info.Length <= Options.MaxLogicalBytes &&
+                parallel.TryPrepare(id, file, input, root, worker, ct) is { } result) return (result, null);
             string digest = ReFS.HashFile(input, ct, out long bytes, HashBufferSize(file.Info.Length));
             worker?.Hashed(start, bytes);
             if (bytes != file.Info.Length) throw new IOException("Source length changed during scan: " + file.Path);
@@ -286,7 +294,9 @@ public sealed partial class SnapshotStore
         GenerationId? mergedParent = null)
     {
         var index = cache ?? new DirectoryIndex();
-        var scan = Scan(root, previous, index, ct);
+        using var parallel = OperatingSystem.IsWindows() && previous != null && Options.CloneOptions.MaxParallelism >= 2
+            ? new ParallelCapture(this) : null;
+        var scan = Scan(root, previous, index, ct, parallel);
         var (id, rootId, next, updates, missing, incremental, records, _, reason, _, _, _) = scan;
         int changed = missing.Count + updates.Count(i => !i.Same(index.Items.GetValueOrDefault(i.Path)));
         // A current-only collection can compact the base of an already-open handle in another process.
@@ -307,7 +317,7 @@ public sealed partial class SnapshotStore
         if (!compact && inheritsEntries && rootId.HasValue && (index.PendingIds != null || previous?.Fork != null))
             revision = revision with { RootId = null, Cursor = null, Fork = new(rootId.Value, next, index.PendingIds) };
         index.PendingIds = null;
-        var digest = Save(revision, root, ct);
+        var digest = Save(revision, root, ct, parallel);
         return new(revision, index, new(id, changed, incremental, records, reason)
             { HashedFiles = scan.HashedFiles, ReusedHashes = scan.ReusedHashes, ScannedDirectories = scan.ScannedDirectories }, digest);
     }

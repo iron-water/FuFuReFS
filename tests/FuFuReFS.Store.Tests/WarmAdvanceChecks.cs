@@ -21,6 +21,7 @@ internal static class WarmAdvanceChecks
             await TamperedAsync(Case(run, "tampered"));
             await CancelledAsync(Case(run, "cancelled"));
             await ConcurrentAsync(Case(run, "concurrent"));
+            await RefillAsync(Case(run, "refill"));
             await ReclaimAsync(Case(run, "reclaim"));
             Check(true, "all warm advance checks");
         }
@@ -203,6 +204,45 @@ internal static class WarmAdvanceChecks
             "concurrent requests roll every idle entry forward exactly once");
         Check(pool.Snapshot() is { Built: 3 } && pool.ReadyCount == 3,
             "rolling forward builds no replacements and loses no entry");
+    }
+
+    private static async Task RefillAsync(string caseDir)
+    {
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int block = 0;
+        var store = SnapshotStore.Open(Path.Combine(caseDir, "store"), new()
+        {
+            Policy = _ =>
+            {
+                if (Interlocked.Exchange(ref block, 0) == 1)
+                {
+                    started.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("Refill was not released.");
+                }
+                return EntryPolicy.Track;
+            }
+        });
+        store.Initialize("main", NewSource(caseDir, 1));
+        using var pool = new WarmPool(store, "main", new() { Capacity = 1, MaxConcurrency = 2 });
+        await pool.WarmAsync();
+        Volatile.Write(ref block, 1);
+        using var lease = await pool.RentAsync(Path.Combine(caseDir, "rent"));
+        try
+        {
+            Check(lease.FromWarmPool && started.Wait(TimeSpan.FromSeconds(3)), "a hit starts the default automatic refill");
+            var concurrent = await pool.WarmAsync();
+            Check(concurrent is { Built: 0, Ready: 0, Skipped: false } && WarmEntries(store).Length == 1,
+                "an explicit request does not clone the last slot twice during automatic refill");
+            File.WriteAllText(Path.Combine(lease.Destination, "f0.txt"), "next");
+            lease.Workspace.Checkpoint();
+            Check(store.Publish(lease.Workspace, "main", lease.Base).Published, "publish during an automatic refill");
+            Check((await pool.WarmAsync()) is { Built: 1, Ready: 1 }, "an old clone does not reserve a slot for a newer head");
+        }
+        finally { release.Set(); }
+        Check(WaitUntil(() => pool.Snapshot() is { Ready: 1, Built: 2, PendingWarmRequests: 0 }, TimeSpan.FromSeconds(3)) &&
+            File.ReadAllText(Path.Combine(WarmEntries(store).Single(), "f0.txt")) == "next",
+            "the discarded automatic clone leaves only the new head ready");
     }
 
     private static async Task ReclaimAsync(string caseDir)

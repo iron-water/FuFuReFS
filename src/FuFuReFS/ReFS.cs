@@ -557,14 +557,16 @@ public static partial class ReFS
         ManifestCopyWorker? track = null, FileAttributes? restore = null)
     {
         ct.ThrowIfCancellationRequested();
-        using var input = Native.OpenRead(longSrc);
+        FileAttributes sourceFlags = default;
+        using var input = restore == null ? Native.OpenRead(longSrc) : Native.OpenStoreFile(longSrc, false, out sourceFlags);
         if (restore != null)
         {
             if (Native.GetFileSize(input) != hintSize) throw new InvalidDataException("Invalid source length: " + longSrc);
-            if (track != null) track.SourceReadOnly = File.GetAttributes(input).HasFlag(FileAttributes.ReadOnly);
+            if (track != null) track.SourceReadOnly = sourceFlags.HasFlag(FileAttributes.ReadOnly);
         }
         SafeFileHandle output;
-        using (meter?.Time(Phase.Creation)) output = Native.CreateNewWrite(longDest);
+        using (meter?.Time(Phase.Creation)) output = restore == null
+            ? Native.CreateNewWrite(longDest) : Native.OpenStoreFile(longDest, create: true);
         try
         {
             using (output)

@@ -9,7 +9,11 @@ internal static class WarmReturnChecks
         await NestedAsync(root);
         await MetadataAsync(root, native);
         await IdentityAsync(root);
-        if (native) await AdoptionAsync(root);
+        if (native)
+        {
+            await AdoptionAsync(root);
+            await EmptyAdoptionAsync(root);
+        }
     }
 
     // The original end-to-end flow: a private edit, an ignored entry, a replacement and a moved branch head.
@@ -178,6 +182,25 @@ internal static class WarmReturnChecks
         using (var d = await pool.RentAsync(path))
             Check(!d.FromWarmPool && !File.Exists(Path.Combine(path, "extra")) && File.ReadAllText(file) == "base",
                 "a recycled entry with an unknown file is dropped at adoption");
+    }
+
+    private static async Task EmptyAdoptionAsync(string root)
+    {
+        string caseDir = Path.Combine(root, "empty-adoption");
+        string source = Directory.CreateDirectory(Path.Combine(caseDir, "source")).FullName;
+        string destination = Path.Combine(caseDir, "rent");
+        var store = SnapshotStore.Open(Path.Combine(caseDir, "store"));
+        store.Initialize("main", source);
+        using var pool = new WarmPool(store, "main", new() { AutoRefill = false, Capacity = 1 });
+        using (var first = await pool.RentAsync(destination))
+            Check(first.ReturnForReuse(), "an empty tree is recyclable");
+        using (var clean = await pool.RentAsync(destination))
+            Check(clean.FromWarmPool && clean.ReturnForReuse(), "an empty tree survives repeated reuse");
+        File.WriteAllText(Path.Combine(WarmEntries(store).Single(), "extra"), "leak");
+        using var next = await pool.RentAsync(destination);
+        Check(!next.FromWarmPool && !Directory.EnumerateFileSystemEntries(destination).Any() && pool.Snapshot().Evicted == 1,
+            "an empty returned tree with a new file is discarded before delivery");
+        next.Workspace.Destroy();
     }
 
     // One small case directory with its own store, pool and two entry tree.

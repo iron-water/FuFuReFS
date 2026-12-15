@@ -29,7 +29,7 @@ internal static class DirectoryIdentities
         }
     }
 
-    private static bool VisitWindows(string path, Action<Entry> visit, CancellationToken ct)
+    internal static bool VisitWindows(string path, Action<Entry> visit, CancellationToken ct, long maxEntries = long.MaxValue)
     {
         const int fileIdExtdDirectoryInfo = 19, header = 88, capacity = 64 * 1024;
         using var handle = Native.OpenDirectoryList(path);
@@ -58,6 +58,7 @@ internal static class DirectoryIdentities
                     var chars = MemoryMarshal.Cast<byte, char>(span.Slice(header, bytes));
                     if (!chars.SequenceEqual(".") && !chars.SequenceEqual(".."))
                     {
+                        if (--maxEntries < 0) return false;
                         var id = new Guid(span.Slice(72, 16));
                         if (id == Guid.Empty) throw new InvalidDataException("No usable file ID.");
                         visit(new(new string(chars), (FileAttributes)BitConverter.ToUInt32(span[56..]), id,

@@ -41,7 +41,7 @@ public static partial class ReFS
         internal CloneReport StageWindows(string source, SafeFileHandle output, TreeEntry entry, FileAttributes attributes, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            using var input = Native.OpenRead(Native.LongPath(source));
+            using var input = Native.OpenStoreFile(Native.LongPath(source));
             if (entry.FileId is Guid id && Native.TryFileIdentity(input) != id)
                 throw new IOException("Source replaced during checkpoint: " + entry.RelativePath);
             var timestamp = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc);

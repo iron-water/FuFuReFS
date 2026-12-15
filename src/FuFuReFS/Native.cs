@@ -83,6 +83,73 @@ internal static unsafe class Native
         finally { ArrayPool<char>.Shared.Return(rented); }
     }
 
+    // Store paths are already absolute. Refuse redirection in the kernel path walk, including
+    // intermediate junctions. Limit the native path to ordinary local drives on modern Windows.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UnicodeName { internal ushort Length, Capacity; internal char* Buffer; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ObjectAttributes
+    {
+        internal uint Size;
+        internal nint Root;
+        internal UnicodeName* Name;
+        internal uint Attributes;
+        internal nint Security, QualityOfService;
+    }
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern int NtCreateFile(out SafeFileHandle file, uint access, ref ObjectAttributes attributes,
+        nint* ioStatus, nint allocationSize, uint fileAttributes, uint share, uint disposition, uint options, nint ea, uint eaSize);
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern int RtlNtStatusToDosError(int status);
+
+    internal static SafeFileHandle OpenStoreFile(string longPath, bool create = false) =>
+        OpenStoreFile(longPath, create, out _);
+
+    internal static SafeFileHandle OpenStoreFile(string longPath, bool create, out FileAttributes attributes)
+    {
+        attributes = default;
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763) && longPath.Length is > 7 and < 32767 &&
+            longPath.StartsWith(@"\\?\", StringComparison.Ordinal) && char.IsAsciiLetter(longPath[4]) &&
+            longPath[5] == ':' && longPath[6] == '\\')
+        {
+            const uint caseInsensitive = 0x40, dontReparse = 0x1000;
+            const uint sequential = 4, synchronous = 0x20, nonDirectory = 0x40, open = 1, createNew = 2;
+            string name = string.Concat(@"\??\", longPath.AsSpan(4));
+            fixed (char* ptr = name)
+            {
+                ushort bytes = checked((ushort)(name.Length * 2));
+                var text = new UnicodeName { Length = bytes, Capacity = bytes, Buffer = ptr };
+                var request = new ObjectAttributes { Size = (uint)sizeof(ObjectAttributes), Name = &text,
+                    Attributes = caseInsensitive | dontReparse };
+                nint* ioStatus = stackalloc nint[2];
+                uint access = create ? FileWriteData | FileWriteAttributes : FileReadData | FileReadAttributes;
+                int status = NtCreateFile(out var handle, access | Synchronize, ref request, ioStatus, 0,
+                    FileAttributeNormal, create ? 0 : FileShareRead, create ? createNew : open,
+                    sequential | synchronous | nonDirectory, 0, 0);
+                if (status == 0)
+                {
+                    if (create) return handle;
+                    try
+                    {
+                        attributes = File.GetAttributes(handle);
+                        if ((attributes & FileAttributes.ReparsePoint) == 0) return handle;
+                        throw new IOException("Root paths must not pass through links: " + longPath);
+                    }
+                    catch { handle.Dispose(); throw; }
+                }
+                handle.Dispose();
+                if (status == unchecked((int)0xC000050B)) throw new IOException("Root paths must not pass through links: " + longPath);
+                int error = RtlNtStatusToDosError(status);
+                if (error is not (1 or 50 or 87 or 120)) throw IoError(error, longPath);
+            }
+        }
+        ReFS.NoLinks(create ? Path.GetDirectoryName(longPath)! : longPath);
+        if (create) return CreateNewWrite(longPath);
+        var file = OpenRead(longPath);
+        try { attributes = File.GetAttributes(file); return file; }
+        catch { file.Dispose(); throw; }
+    }
+
     internal static SafeFileHandle OpenRead(string longPath)
     {
         var h = CreateFileW(longPath, FileReadData | FileReadAttributes | Synchronize, FileShareRead, 0, OpenExisting, SequentialScan, 0);

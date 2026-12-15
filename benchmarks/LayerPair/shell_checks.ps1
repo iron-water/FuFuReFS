@@ -71,22 +71,28 @@ function Invoke-Pair {
         [void]$psi.Environment.Remove($key)
     }
     if ($GitRoot) { $psi.Environment['PAIR_GIT_ROOT'] = $gitRootPath }
-    foreach ($key in $Environment.Keys) { $psi.Environment[$key] = [string]$Environment[$key] }
+    foreach ($key in $Environment.Keys) {
+        [void]$psi.Environment.Remove($key)
+        if ($null -ne $Environment[$key]) { $psi.Environment[$key] = [string]$Environment[$key] }
+    }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = [System.Diagnostics.Process]::Start($psi)
-    $outTask = $proc.StandardOutput.ReadToEndAsync()
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    if (-not $proc.WaitForExit(30000)) {
-        try { $proc.Kill($true) } catch { }
-        throw 'LayerPair child process did not exit within 30 seconds'
-    }
-    $proc.WaitForExit()
-    [pscustomobject]@{
-        ExitCode = $proc.ExitCode
-        Stdout = $outTask.GetAwaiter().GetResult()
-        Stderr = $errTask.GetAwaiter().GetResult()
-        ElapsedMs = $watch.Elapsed.TotalMilliseconds
-    }
+    try {
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $drains = [System.Threading.Tasks.Task[]]@($outTask, $errTask)
+        if (-not $proc.WaitForExit(30000) -or
+            -not [System.Threading.Tasks.Task]::WaitAll($drains, [Math]::Max(0, 30000 - [int]$watch.ElapsedMilliseconds))) {
+            if (-not $proc.HasExited) { $proc.Kill($true) }
+            throw 'LayerPair process or output pipes exceeded 30 seconds'
+        }
+        [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            Stdout = $outTask.Result
+            Stderr = $errTask.Result
+            ElapsedMs = $watch.Elapsed.TotalMilliseconds
+        }
+    } finally { $proc.Dispose() }
 }
 
 function Invoke-ShellRun {
@@ -116,8 +122,7 @@ function Convert-ToMsysPath([string]$path) {
 }
 
 function Get-MarkerCount([string]$marker) {
-    @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marker) }).Count
+    @(Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%$marker%'" -ErrorAction Stop).Count
 }
 
 function Wait-MarkerGone([string]$marker, [int]$timeoutMs = 3000) {
@@ -129,8 +134,13 @@ function Wait-MarkerGone([string]$marker, [int]$timeoutMs = 3000) {
     (Get-MarkerCount $marker) -eq 0
 }
 
-function Get-EnvLines([string]$text) {
-    @($text -split "`n" | Where-Object { $_ -ne '' -and $_ -notmatch '^PAIR_(BASH|BASH_ENTRY|GIT_ROOT)=' })
+function Compare-ShellEnvironment([string]$Label, [hashtable]$Variables) {
+    $command = '/usr/bin/env | LC_ALL=C sort'
+    $bin = (Invoke-ShellRun -Command $command -Select @{ PAIR_BASH_ENTRY = 'bin' } -Environment $Variables).Json
+    $usr = (Invoke-ShellRun -Command $command -Select @{ PAIR_BASH_ENTRY = 'usr' } -Environment $Variables).Json
+    # Include every variable, with case preserved. Do not log inherited values on failure.
+    Check $Label ($bin.ok -and $usr.ok -and $bin.stdout -ceq $usr.stdout) 'bin and usr differ'
+    $bin.stdout -split "`n"
 }
 
 $exitCode = 0
@@ -151,22 +161,23 @@ try {
     Check 'PAIR_BASH_ENTRY=usr selects fast entry' ($usrRun.Json.ok -and $usrRun.Json.bash -eq $usrBash) "bash=$($usrRun.Json.bash)"
     Check 'fast entry reports the same MSYSTEM' ($usrRun.Json.stdout -eq $baselineMsystem) "bin=$baselineMsystem usr=$($usrRun.Json.stdout)"
 
-    $legacyRun = Invoke-ShellRun -Command 'printf "%s" "$MSYSTEM"' -Select @{ PAIR_BASH = $usrBash }
+    $legacyRun = Invoke-ShellRun -Command 'printf "%s%s" "$MSYSTEM" "${PAIR_BASH-}"' -Select @{ PAIR_BASH = $usrBash }
     Check 'PAIR_BASH=usr path selects normalized fast entry' ($legacyRun.Json.ok -and $legacyRun.Json.bash -eq $usrBash -and $legacyRun.Json.stdout -eq $baselineMsystem) "bash=$($legacyRun.Json.bash)"
 
     # 2. Full inherited environment (PATH incl. HOME/bin, MSYSTEM, EXEPATH, PLINK_PROTOCOL, custom variables).
     $customValue = $cnText + ' with spaces'
-    $envScript = '/usr/bin/env | LC_ALL=C sort'
-    $envBin = Invoke-ShellRun -Command $envScript -Select @{ PAIR_BASH_ENTRY = 'bin' } -Environment @{ PAIR_CHECK_ENV = $customValue }
-    $envUsr = Invoke-ShellRun -Command $envScript -Select @{ PAIR_BASH_ENTRY = 'usr' } -Environment @{ PAIR_CHECK_ENV = $customValue }
-    $binEnvLines = Get-EnvLines $envBin.Json.stdout
-    $usrEnvLines = Get-EnvLines $envUsr.Json.stdout
-    $envDiff = @(Compare-Object $binEnvLines $usrEnvLines)
-    Check 'full environment matches bin vs usr' ($envBin.Json.ok -and $envUsr.Json.ok -and $envDiff.Count -eq 0) "diff=$($envDiff.Count)"
-    $binPathLine = @($binEnvLines | Where-Object { $_ -like 'PATH=*' })
-    $usrPathLine = @($usrEnvLines | Where-Object { $_ -like 'PATH=*' })
-    Check 'PATH includes Git bin prefixes on both entries' ($binPathLine.Count -eq 1 -and $binPathLine[0] -match '(^|:)/usr/bin(:|$)' -and $usrPathLine.Count -eq 1 -and $binPathLine[0] -eq $usrPathLine[0]) 'PATH lines differ'
-    Check 'custom environment variable inherited' (($binEnvLines -contains "PAIR_CHECK_ENV=$customValue") -and ($usrEnvLines -contains "PAIR_CHECK_ENV=$customValue")) 'missing PAIR_CHECK_ENV'
+    $envLines = Compare-ShellEnvironment 'full environment matches bin vs usr' @{ PAIR_CHECK_ENV = $customValue }
+    Check 'PATH includes Git bin prefixes on both entries' ([bool]($envLines -cmatch '^PATH=/usr/bin:/[^:]+/bin:/usr/bin:'))
+    Check 'custom environment variable inherited' ($envLines -ccontains "PAIR_CHECK_ENV=$customValue")
+    Check 'launcher selectors stay private' (-not ($envLines -match '^PAIR_(BASH|BASH_ENTRY|GIT_ROOT)='))
+    $overrides = Compare-ShellEnvironment 'existing launcher variables and POSIX HOME match' @{
+        PLINK_PROTOCOL = 'custom'; MSYSTEM = 'dirty'; EXEPATH = 'wrong'; HOME = (Convert-ToMsysPath $cwd) + '/'
+    }
+    Check 'launcher preserves inherited PLINK_PROTOCOL' ($overrides -ccontains 'PLINK_PROTOCOL=custom')
+    $profiles = @{ HOME = $null; HOMEDRIVE = $cwd.Substring(0, 2); HOMEPATH = $cwd.Substring(2); USERPROFILE = $tempDir }
+    Compare-ShellEnvironment 'existing HOMEDRIVE + HOMEPATH match' $profiles | Out-Null
+    $profiles.HOMEPATH += '\missing'
+    Compare-ShellEnvironment 'missing home falls back to USERPROFILE' $profiles | Out-Null
 
     $resolveCommand = 'command -v python.exe; command -v bash; command -v sh; command -v dd; command -v git'
     $resolveBin = Invoke-ShellRun -Command $resolveCommand -Select @{ PAIR_BASH_ENTRY = 'bin' }
@@ -174,15 +185,21 @@ try {
     $resolveLines = @($resolveBin.Json.stdout -split "`n" | Where-Object { $_ -ne '' })
     Check 'command resolution matches both entries' ($resolveBin.Json.ok -and $resolveUsr.Json.ok -and $resolveBin.Json.stdout -eq $resolveUsr.Json.stdout -and $resolveLines.Count -eq 5) "lines=$($resolveLines.Count) diff=$($resolveBin.Json.stdout -ne $resolveUsr.Json.stdout)"
 
-    # 3. BASH_ENV is still stripped by the shell launcher.
+    # 3. Host hooks, inherited options and functions must not alter the workload.
     $poisonScript = Join-Path $tempDir 'poison.sh'
     $poisonFile = Join-Path $cwd 'poisoned.txt'
     [System.IO.File]::WriteAllText($poisonScript, "printf poisoned > poisoned.txt`n")
     $poisonPosix = Convert-ToMsysPath $poisonScript
     foreach ($entry in 'bin', 'usr') {
         if (Test-Path -LiteralPath $poisonFile) { Remove-Item -LiteralPath $poisonFile -Force }
-        $run = Invoke-ShellRun -Command ':' -Select @{ PAIR_BASH_ENTRY = $entry } -Environment @{ BASH_ENV = $poisonPosix }
-        Check "BASH_ENV not sourced ($entry)" ($run.Json.ok -and -not (Test-Path -LiteralPath $poisonFile)) 'poison file created'
+        $polluted = @{
+            BASH_ENV = $poisonPosix; Env = 'wrong'; CdPath = 'wrong'; msys2_arg_conv_excl = 'wrong'
+            BASHOPTS = 'failglob'; SHELLOPTS = 'nounset:xtrace'; 'BASH_FUNC_printf%%' = '() { echo wrong; }'
+        }
+        $command = '[[ ! -v Env && ! -v CdPath && ! -o nounset ]] && ! shopt -q failglob && printf "%s" "$MSYS2_ARG_CONV_EXCL"'
+        $run = Invoke-ShellRun -Command $command -Select @{ PAIR_BASH_ENTRY = $entry } -Environment $polluted
+        Check "BASH_ENV not sourced ($entry)" (-not (Test-Path -LiteralPath $poisonFile)) 'poison file created'
+        Check "inherited options and hooks isolated ($entry)" ($run.Json.ok -and $run.Json.stdout -ceq '*' -and $run.Json.stderr -ceq '')
     }
 
     # 4. Empty command, explicit stdout/stderr, LF newlines and no trailing newline.
@@ -226,6 +243,10 @@ try {
     foreach ($entry in 'bin', 'usr') {
         $run = Invoke-ShellRun -Command "printf 'err-line\n' >&2; exit 7" -Select @{ PAIR_BASH_ENTRY = $entry }
         Check "non-zero exit reported ($entry)" (-not $run.Json.ok -and $run.Json.error -eq 'exit' -and $run.Json.message -ceq "Bash exited 7: err-line`n") "message=[$($run.Json.message)]"
+        $failed = Invoke-ShellRun -Command 'sleep 10 & printf "failure" >&2; exit 13' -Budget 2 -Select @{ PAIR_BASH_ENTRY = $entry }
+        Check "exit error survives background pipe holder ($entry)" ($failed.Json.error -eq 'exit' -and $failed.Json.message -ceq 'Bash exited 13: failure')
+        $late = Invoke-ShellRun -Command 'printf parent; (sleep 0.1; printf child; printf late >&2) &' -Select @{ PAIR_BASH_ENTRY = $entry }
+        Check "late child output fully drained ($entry)" ($late.Json.ok -and $late.Json.stdout -ceq 'parentchild' -and $late.Json.stderr -ceq 'late')
     }
 
     # 7. Timeout and process-tree cleanup. A job object also catches background pipe holders and detached children.
@@ -271,6 +292,8 @@ try {
     Check 'PAIR_BASH + PAIR_BASH_ENTRY conflict rejected' ($conflict.ExitCode -ne 0 -and $conflict.Stderr -match 'not both') "exit=$($conflict.ExitCode)"
     $missing = Invoke-Pair -Arguments @('shell-run', $cwd, '5', ':') -Environment @{ PAIR_BASH_ENTRY = 'usr'; PAIR_GIT_ROOT = (Join-Path $tempDir 'no-git') }
     Check 'missing Git Bash path rejected' ($missing.ExitCode -ne 0 -and $missing.Stderr -match 'Could not find file|FileNotFound') "exit=$($missing.ExitCode)"
+    $missingDefault = Invoke-Pair -Arguments @('shell-run', $cwd, '5', ':') -Environment @{ PAIR_GIT_ROOT = (Join-Path $tempDir 'no-git') }
+    Check 'default bin honors PAIR_GIT_ROOT' ($missingDefault.ExitCode -ne 0 -and $missingDefault.Stderr -match 'no-git[\\/]bin[\\/]bash.exe')
 
     Write-Host ''
     Write-Host "Checks passed: $script:passCount, failed: $($script:failures.Count)"

@@ -3,7 +3,8 @@ using System.Diagnostics;
 namespace FuFuReFS.Store;
 
 /// <summary>Save covers staging file data. PublishManifest covers manifest publication.
-/// ReserveCopies, Preflight and CopyFiles are nested within Apply. Do not sum their wall times with Apply.</summary>
+/// ReserveCopies, Preflight and CopyFiles are nested within Apply. For a large single-file edit Save
+/// can overlap Scan. Do not sum overlapping or nested wall times.</summary>
 public enum StorePhase { Scan, Save, Apply, LoadIndex, PublishManifest, ValidateReadIndex, BindFork, ReserveCopies, Preflight, CopyFiles }
 
 /// <summary>Totals for one phase. WallTime sums elapsed time per call. ParallelWorkerTime sums elapsed time

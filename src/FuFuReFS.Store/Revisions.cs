@@ -41,9 +41,11 @@ internal sealed class DirectoryIndex
     internal long Bytes { get; private set; }
     internal void Set(string path, Item? item)
     {
+        bool removed = Items.Remove(path, out var old);
+        if (!removed && item == null) return;
         tree = null;
         var parent = Path.GetDirectoryName(path)!;
-        if (Items.Remove(path, out var old))
+        if (old != null)
         {
             if (old.Entry.FileId is Guid prior) Names.Remove(prior);
             if (old.Entry.InternalAbsolute) InternalLinks--;
@@ -197,11 +199,11 @@ public sealed partial class SnapshotStore
     }
 
     // Staging keeps partial generations invisible. Only explicit history truncation rewrites a published v2 manifest.
-    private byte[] Save(Revision revision, string root, CancellationToken ct) =>
+    private byte[] Save(Revision revision, string root, CancellationToken ct, ParallelCapture? parallel) =>
         Stage(revision.Id, stage =>
         {
-            using var meter = Measure(StorePhase.Save);
-            var files = revision.Updates.Where(i => i.Owner == revision.Id).ToArray();
+            var files = revision.Updates.Where(i => i.Owner == revision.Id && i.Path != parallel?.PreparedPath).ToArray();
+            using var meter = parallel?.PreparedPath != null && files.Length == 0 ? null : Measure(StorePhase.Save);
             if (files.Length == 0) return revision;
 
             // Only this operation can populate the new private staging tree. Sorted siblings normally share a parent.
@@ -245,7 +247,7 @@ public sealed partial class SnapshotStore
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
             }
             return revision;
-        }, ct) ?? throw new InvalidOperationException("Checkpoint did not produce a manifest.");
+        }, ct, parallel) ?? throw new InvalidOperationException("Checkpoint did not produce a manifest.");
 
     private static int HashBufferSize(long length) => OperatingSystem.IsWindows() && length >= 8L * 1024 * 1024
         ? 1024 * 1024 : 128 * 1024;
@@ -253,11 +255,18 @@ public sealed partial class SnapshotStore
     private static void SaveFile(string root, string destination, Item item, ReFS.ManifestCopyWorker copier,
         FileMeter? meter, CancellationToken ct)
     {
+        if (CopyAndHash(root, destination, item, copier, meter, ct) != item.Entry.Sha256)
+            throw new IOException("File changed during checkpoint: " + item.Path);
+    }
+
+    private static string CopyAndHash(string root, string destination, Item item, ReFS.ManifestCopyWorker copier,
+        FileMeter? meter, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
         string source = Path.Combine(root, item.Path);
         string dest = Path.Combine(destination, item.Path);
         long start = meter == null ? 0 : Stopwatch.GetTimestamp();
-        ReFS.NoLinks(source); // The caller owns this path. Never cache checks of its ancestors.
+        if (!OperatingSystem.IsWindows()) ReFS.NoLinks(source); // StageWindows opens without redirects.
         using var handle = OperatingSystem.IsWindows() ? Native.CreateNewWrite(Native.LongPath(dest), readBack: true) : null;
         var report = handle == null ? copier.Copy(source, dest, item.Entry, item.Attributes, ct)
             : copier.StageWindows(source, handle, item.Entry, item.Attributes, ct);
@@ -272,17 +281,18 @@ public sealed partial class SnapshotStore
         int bufferBytes = HashBufferSize(report.ClonedBytes);
         string digest = ReFS.HashFile(data, ct, out long bytes, bufferBytes);
         meter?.Hashed(hashStart, bytes);
-        if (bytes != item.Entry.Length || digest != item.Entry.Sha256)
+        if (bytes != item.Entry.Length)
             throw new IOException("File changed during checkpoint: " + item.Path);
         if (handle != null) File.SetAttributes(handle, File.GetAttributes(handle) | FileAttributes.ReadOnly);
         else File.SetAttributes(dest, File.GetAttributes(dest) | FileAttributes.ReadOnly);
+        return digest;
     }
 
-    private byte[]? Stage(GenerationId id, Func<string, Revision?> build, CancellationToken ct)
+    private byte[]? Stage(GenerationId id, Func<string, Revision?> build, CancellationToken ct, ParallelCapture? parallel = null)
     {
         string path = Generation(id), stage = path + ".building";
         ReFS.NoLinks(Path.GetDirectoryName(stage)!);
-        Native.NewDirectory(stage);
+        if (parallel?.TakeStage(stage) != true) Native.NewDirectory(stage);
         try
         {
             var revision = build(stage);

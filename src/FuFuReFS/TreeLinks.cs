@@ -139,7 +139,8 @@ public static partial class ReFS
             return;
         }
 
-        // BFS by depth: delete files & links in parallel at each level, then remove empty directories bottom-up in parallel.
+        // Keep descendants in native path form so each entry needs only one path string.
+        if (OperatingSystem.IsWindows()) root = Native.LongPath(root);
         var levels = new List<List<string>> { new() { root } };
         var opts = new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = ct };
 
@@ -147,16 +148,38 @@ public static partial class ReFS
         {
             ct.ThrowIfCancellationRequested();
             var current = levels[depth];
-            var next = new ConcurrentBag<string>();
+            var next = new List<string>();
             if (current.Count == 1 && workers > 1)
             {
-                DeleteFilesInDirectory(current[0], next, workers, ct);
+                DeleteFlatDirectory(Files(current[0]), opts);
+            }
+            else if (workers == 1)
+            {
+                foreach (var dir in current) VisitDirectory(dir);
             }
             else
             {
-                Parallel.ForEach(current, opts, dir => DeleteFilesInDirectory(dir, next, 1, ct));
+                Parallel.ForEach(current, opts, VisitDirectory);
             }
-            if (!next.IsEmpty) levels.Add([.. next]);
+            if (next.Count != 0) levels.Add(next);
+
+            void VisitDirectory(string dir)
+            {
+                foreach (var file in Files(dir)) DeleteSingleEntry(file.Path, file.IsDir);
+            }
+
+            FileSystemEnumerable<(string Path, bool IsDir)> Files(string dir) =>
+                new(dir, static (ref FileSystemEntry e) => (e.ToFullPath(), e.IsDirectory), AllEntries)
+                { ShouldIncludePredicate = FileOrLink };
+
+            bool FileOrLink(ref FileSystemEntry entry)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!entry.IsDirectory || entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) return true;
+                var path = entry.ToFullPath();
+                lock (next) next.Add(path);
+                return false;
+            }
         }
 
         for (int depth = levels.Count - 1; depth >= 0; depth--)
@@ -165,7 +188,11 @@ public static partial class ReFS
             var level = levels[depth];
             if (level.Count <= 4 || workers == 1)
             {
-                foreach (var dir in level) DeleteSingleEntry(dir, isDirectory: true);
+                foreach (var dir in level)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    DeleteSingleEntry(dir, isDirectory: true);
+                }
             }
             else
             {
@@ -174,37 +201,31 @@ public static partial class ReFS
         }
     }
 
-    private static void DeleteFilesInDirectory(string dir, ConcurrentBag<string> childDirs, int fileWorkers, CancellationToken ct)
+    private static void DeleteFlatDirectory(IEnumerable<(string Path, bool IsDir)> files, ParallelOptions opts)
     {
-        List<(string Path, bool IsDir)>? filesToParallel = fileWorkers > 1 ? [] : null;
-        var entries = new FileSystemEnumerable<(bool IsDir, bool IsLink, string Name)>(
-            dir,
-            static (ref FileSystemEntry e) => (e.IsDirectory, e.Attributes.HasFlag(FileAttributes.ReparsePoint), e.FileName.ToString()),
-            AllEntries);
-
-        foreach (var e in entries)
+        // Keep small deletes inline, including their original I/O exceptions. For larger
+        // directories, replay just the prefix and stream the rest through the same enumerator.
+        const int inlineLimit = 32;
+        using var cursor = files.GetEnumerator();
+        var prefix = new List<(string Path, bool IsDir)>();
+        while (prefix.Count <= inlineLimit && cursor.MoveNext()) prefix.Add(cursor.Current);
+        if (prefix.Count <= inlineLimit)
         {
-            ct.ThrowIfCancellationRequested();
-            string full = Path.Combine(dir, e.Name);
-            if (e.IsDir && !e.IsLink)
-                childDirs.Add(full);
-            else if (filesToParallel is not null)
-                filesToParallel.Add((full, e.IsDir));
-            else
-                DeleteSingleEntry(full, e.IsDir);
+            foreach (var file in prefix)
+            {
+                opts.CancellationToken.ThrowIfCancellationRequested();
+                DeleteSingleEntry(file.Path, file.IsDir);
+            }
+            return;
         }
 
-        if (filesToParallel is { Count: > 0 })
+        var entries = Partitioner.Create(AllFiles(), EnumerablePartitionerOptions.NoBuffering);
+        Parallel.ForEach(entries, opts, static file => DeleteSingleEntry(file.Path, file.IsDir));
+
+        IEnumerable<(string Path, bool IsDir)> AllFiles()
         {
-            if (filesToParallel.Count <= 32)
-            {
-                foreach (var item in filesToParallel) DeleteSingleEntry(item.Path, item.IsDir);
-            }
-            else
-            {
-                Parallel.ForEach(filesToParallel, new ParallelOptions { MaxDegreeOfParallelism = fileWorkers, CancellationToken = ct },
-                    item => DeleteSingleEntry(item.Path, item.IsDir));
-            }
+            foreach (var file in prefix) yield return file;
+            while (cursor.MoveNext()) yield return cursor.Current;
         }
     }
 

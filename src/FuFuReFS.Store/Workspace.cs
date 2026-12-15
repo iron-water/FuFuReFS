@@ -211,9 +211,13 @@ public sealed partial class SnapshotStore
                 (i, _, worker) =>
                 {
                     string source = Resolve(i);
-                    ReFS.NoLinks(source);
                     string file = Path.Combine(root, i.Path);
-                    ReFS.NoLinks(Path.GetDirectoryName(file)!);
+                    // Windows manifest copies check both paths as part of opening the files.
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        ReFS.NoLinks(source);
+                        ReFS.NoLinks(Path.GetDirectoryName(file)!);
+                    }
                     long start = worker.Meter == null ? 0 : Stopwatch.GetTimestamp();
                     var report = worker.Copier.Copy(source, file, i.Entry, i.Attributes, ct, tracking != null,
                         i.Attributes & PortableFlags);
@@ -247,7 +251,8 @@ public sealed partial class SnapshotStore
                 if ((File.GetAttributes(path) & PortableFlags) != flags) File.SetAttributes(path, flags);
             }
         }
-        return add.Select(i => i.Path).Union(remove.Select(i => i.Path), ReFS.PathComparer).Count();
+        return remove.Length == 0 ? add.Length : add.Length == 0 ? remove.Length :
+            add.Select(i => i.Path).Union(remove.Select(i => i.Path), ReFS.PathComparer).Count();
     }
 }
 

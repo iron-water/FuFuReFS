@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -160,6 +159,7 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
     private readonly string? poolRoot;
     private readonly object gate = new();
     private readonly Queue<WarmEntry> ready = new();
+    private readonly Dictionary<GenerationId, int> building = new();
     private readonly SemaphoreSlim buildSlots;
     private readonly CancellationTokenSource lifetime = new();
     private readonly ManualResetEventSlim idle = new(initialState: true);
@@ -264,11 +264,11 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         {
             Enter();
             entered = true;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
-            await buildSlots.WaitAsync(linked.Token).ConfigureAwait(false);
+            using var linked = LinkCancellation(cancellationToken, out var token);
+            await buildSlots.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                return Build(count, linked.Token);
+                return Build(count, token);
             }
             finally
             {
@@ -327,12 +327,12 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         ValidateRentDestination(target);
 
         bool staleIdle = false;
-        if (preferWarm && options.Enabled && poolRoot is not null)
+        bool usePool = preferWarm && options.Enabled && options.Capacity > 0;
+        if (usePool && Enter(requireReady: true))
         {
-            Enter();
             try
             {
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
+                using var linked = LinkCancellation(cancellationToken, out var token);
                 var head = store.Head(branch);
                 var entry = TakeReady(head, out staleIdle);
                 if (entry is null && staleIdle && TryEnterBuildSlot())
@@ -342,7 +342,7 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     try
                     {
                         int advancedNow = 0, evictedNow = 0;
-                        Reconcile(store.Head(branch), linked.Token, ref advancedNow, ref evictedNow, one: true);
+                        Reconcile(head, token, ref advancedNow, ref evictedNow, one: true);
                         entry = TakeReady(store.Head(branch), out staleIdle);
                     }
                     finally
@@ -352,15 +352,15 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                 }
                 if (entry is { } candidate)
                 {
-                    var lease = Adopt(candidate, target, linked.Token);
+                    var lease = Adopt(candidate, target, token);
                     if (lease is not null)
                     {
                         Interlocked.Increment(ref adopted);
-                        ScheduleRefill(staleIdle);
+                        ScheduleRefill(staleIdle, lease.Base);
                         return ValueTask.FromResult(lease);
                     }
                 }
-                linked.Token.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
             }
             finally
             {
@@ -370,7 +370,10 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
 
         var workspace = store.Fork(branch, target, cancellationToken);
         Interlocked.Increment(ref coldRents);
-        if (preferWarm && options.Enabled) ScheduleRefill(staleIdle);
+        // Windows directory moves require matching path roots. A cold rent on another drive cannot use a refill.
+        if (usePool && options.AutoRefill && (!OperatingSystem.IsWindows() ||
+            Path.GetPathRoot(poolRoot.AsSpan()).Equals(Path.GetPathRoot(target.AsSpan()), StringComparison.OrdinalIgnoreCase)))
+            ScheduleRefill(staleIdle, workspace.Base);
         return ValueTask.FromResult(new WarmLease(this, workspace, target, fromWarmPool: false));
     }
 
@@ -418,96 +421,70 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         var head = store.Head(branch);
         // Idle entries from older generations follow the head when the delta is small, and are replaced otherwise.
         Reconcile(head, cancellationToken, ref advancedNow, ref evictedNow);
+        // Reconciliation may have followed a newer head while we were applying the delta.
+        if ((advancedNow != 0 || evictedNow != 0) && MissingSlots() > 0) head = store.Head(branch);
 
         while (builtNow < count)
         {
             cancellationToken.ThrowIfCancellationRequested();
             lock (gate)
             {
-                if (ready.Count + advancing >= options.Capacity) break;
+                // A clone of an older head will be discarded and cannot fill a vacancy for this head.
+                int pending = building.GetValueOrDefault(head);
+                if (ready.Count + advancing + pending >= options.Capacity) break;
+                building[head] = pending + 1;
             }
 
             var path = Path.Combine(poolRoot, "entry-" + Guid.NewGuid().ToString("N"));
-            DirectoryIndex index;
-            ForkBaseline? tracking;
+            WarmEntry? prepared = null;
+            bool keep = false;
             try
             {
-                // A pool entry has no resume record or permanent lease file. Adoption binds it under its final path.
-                index = store.PrepareFork(head, path, cancellationToken, out tracking);
-            }
-            catch (OperationCanceledException)
-            {
-                DeleteOwned(path);
-                throw;
+                var index = store.PrepareFork(head, path, cancellationToken, out var tracking);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (store.Head(branch) == head) prepared = new WarmEntry(path, head, index, tracking);
+                else if (DeleteOwned(path)) evictedNow++;
             }
             catch
             {
                 DeleteOwned(path);
                 throw;
             }
-
-            if (cancellationToken.IsCancellationRequested)
+            finally
             {
-                DeleteOwned(path);
-                cancellationToken.ThrowIfCancellationRequested();
-            }
-
-            var latest = store.Head(branch);
-            if (!latest.Equals(head))
-            {
-                if (DeleteOwned(path)) evictedNow++;
-
-                // Keep idle entries eligible for forward application on the next maintenance pass.
-                break;
-            }
-
-            bool keep;
-            lock (gate)
-            {
-                keep = disposed == 0 && ready.Count + advancing < options.Capacity;
-                if (keep) ready.Enqueue(new WarmEntry(path, head, index, tracking));
+                lock (gate)
+                {
+                    if (--building[head] == 0) building.Remove(head);
+                    // A returned lease can have filled the slot during the clone.
+                    if (prepared is { } entry && disposed == 0 && ready.Count + advancing < options.Capacity)
+                    {
+                        ready.Enqueue(entry);
+                        keep = true;
+                    }
+                }
             }
             if (!keep)
             {
-                DeleteOwned(path);
+                if (prepared != null) DeleteOwned(path);
                 break;
             }
             builtNow++;
             Interlocked.Increment(ref built);
         }
 
-        // Concurrent build requests can overshoot the capacity by a small amount; trim deterministically.
-        var excess = new List<WarmEntry>();
-        lock (gate)
-        {
-            while (ready.Count > options.Capacity) excess.Add(ready.Dequeue());
-        }
-        DeleteEntries(excess);
-        evictedNow += excess.Count;
-
         return new WarmPoolReport(builtNow, evictedNow, ReadyCount, Skipped: false, Reason: null) { Advanced = advancedNow };
     }
 
     private WarmLease? Adopt(WarmEntry entry, string destination, CancellationToken cancellationToken)
     {
-        if (!SameVolume(entry.Path, Path.GetDirectoryName(destination)!))
-        {
-            DeleteEntries([entry]);
-            return null;
-        }
-
+        // The rename itself rejects cross-volume moves, including mount points on the same path root.
         try
         {
             Directory.Move(entry.Path, destination);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            DeleteEntries([entry]);
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            DeleteEntries([entry]);
+            DeleteEntry(entry);
             return null;
         }
 
@@ -536,6 +513,15 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         staleIdle = false;
         lock (gate)
         {
+            if (ready.TryPeek(out var first) && first.Baseline == head)
+            {
+                ready.Dequeue();
+                // Only automatic maintenance needs to know about stale entries after a hit.
+                if (options.AutoRefill)
+                    foreach (var other in ready)
+                        if (other.Baseline != head) { staleIdle = true; break; }
+                return first;
+            }
             var count = ready.Count;
             for (int i = 0; i < count && ready.TryDequeue(out var entry); i++)
             {
@@ -742,18 +728,18 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
     /// Schedules one bounded maintenance pass. Older idle entries force a pass even when every slot is occupied, because
     /// the pass rolls them forward instead of building more entries.
     /// </summary>
-    private void ScheduleRefill(bool staleIdle)
+    private void ScheduleRefill(bool staleIdle, GenerationId head)
     {
         if (!options.AutoRefill || !options.Enabled || options.Capacity == 0 || Volatile.Read(ref disposed) != 0) return;
-        if (MissingSlots() <= 0 && !staleIdle) return;
+        if (Volatile.Read(ref refilling) != 0 || (!staleIdle && MissingSlots(head) <= 0)) return;
         if (Interlocked.CompareExchange(ref refilling, 1, 0) != 0) return;
         _ = Task.Run(async () =>
         {
             try
             {
-                int missing = MissingSlots();
+                int missing = MissingSlots(head);
                 if (missing > 0 || staleIdle)
-                    await WarmAsync(Math.Max(missing, 1), lifetime.Token).ConfigureAwait(false);
+                    await WarmAsync(Math.Max(missing, 1)).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
             catch (ObjectDisposedException) { }
@@ -768,10 +754,10 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         });
     }
 
-    /// <summary>Idle slots that no ready entry and no in-flight roll forward occupies.</summary>
-    private int MissingSlots()
+    /// <summary>Pending clones reserve slots for the same head only. Explicit returns still have priority.</summary>
+    private int MissingSlots(GenerationId? head = null)
     {
-        lock (gate) return options.Capacity - ready.Count - advancing;
+        lock (gate) return options.Capacity - ready.Count - advancing - (head is { } id ? building.GetValueOrDefault(id) : 0);
     }
 
     /// <summary>Takes a build slot without waiting, so a rent never queues behind a fork.</summary>
@@ -788,12 +774,14 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         catch (ObjectDisposedException) { }
     }
 
-    private void Enter()
+    private bool Enter(bool requireReady = false)
     {
         lock (gate)
         {
             if (disposed != 0) throw new ObjectDisposedException(nameof(WarmPool));
+            if (requireReady && ready.Count == 0) return false;
             if (activeOperations++ == 0) idle.Reset();
+            return true;
         }
     }
 
@@ -849,20 +837,14 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         catch (ArgumentException) { }
     }
 
-    private static bool SameVolume(string sourcePath, string destinationDirectory)
+    // Enter keeps the lifetime source alive. Only a second cancellable token needs a registration.
+    private CancellationTokenSource? LinkCancellation(CancellationToken caller, out CancellationToken token)
     {
-        try
-        {
-            var from = ReFS.Probe(sourcePath);
-            var to = ReFS.Probe(destinationDirectory);
-            return from.VolumeId is null || to.VolumeId is null ||
-                StringComparer.OrdinalIgnoreCase.Equals(from.VolumeId, to.VolumeId);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException)
-        {
-            // Let Directory.Move decide; it reports a clear error when the rename cannot cross volumes.
-            return true;
-        }
+        token = lifetime.Token;
+        if (!caller.CanBeCanceled) return null;
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, token);
+        token = linked.Token;
+        return linked;
     }
 
     private void ValidateRentDestination(string destination)

@@ -1,0 +1,9 @@
+metric,scope,n,layer_ms,fufu_ms,ratio
+total_geomean,paired complete workspaces,26,,,1.41201748669598
+lifecycle_geomean,paired complete workspaces,26,,,1.06434855176012
+import_geomean,init operation,3,,,1.18700420932204
+FR1,direct read,1,6.806661,4.0233,0.591082764368609
+W2_first_commit,cycle 1,1,21.222992,13.938,0.656740576446526
+W2_commit_median,cycles 2..20,19,17.316801,10.9428,0.631918100808573
+W2_exec_commit_median,cycles 2..20,19,32.85716,93.0705,2.83257895691533
+W2_lifecycle,total minus exec,1,458.067568,1655.7288,3.61459512890028

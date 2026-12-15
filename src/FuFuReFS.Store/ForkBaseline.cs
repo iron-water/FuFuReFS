@@ -97,7 +97,7 @@ internal sealed class ForkBaseline
         // Freeze the high-water mark BEFORE checking the tree. Every later write remains visible to Scan.
         using var journal = new ChangeJournal(state.Root);
         const uint create = 0x100, close = 0x80000000, basicInfo = 0x8000, data = 0x7;
-        var closed = new HashSet<Guid>(Index.FileCount);
+        var closed = new HashSet<Guid>(Reused ? 0 : Index.FileCount);
         var files = new HashSet<Guid>(Index.FileCount);
         foreach (var value in created) if (value != Guid.Empty) files.Add(value);
         if (files.Count != Index.FileCount || files.Contains(Guid.Empty)) throw new InvalidDataException("Missing or ambiguous copy identity.");
@@ -174,13 +174,15 @@ internal sealed class ForkBaseline
             state.Current != basis.Id || basis.PolicyVersion != policyVersion) return basis;
         try
         {
-            var payload = Convert.FromBase64String(seed[64..]);
-            if (!seed.AsSpan(0, 64).SequenceEqual(Convert.ToHexString(SHA256.HashData(payload)))) return basis;
-            using var reader = new BinaryReader(new MemoryStream(payload));
+            var encoded = seed.AsSpan(64);
+            var payload = new byte[encoded.Length / 4 * 3];
+            if (!Convert.TryFromBase64Chars(encoded, payload, out int size) ||
+                !seed.AsSpan(0, 64).SequenceEqual(Convert.ToHexString(SHA256.HashData(payload.AsSpan(0, size))))) return basis;
+            using var reader = new BinaryReader(new MemoryStream(payload, 0, size, writable: false));
             if (reader.ReadString() != basis.Id.Key || new Guid(reader.ReadBytes(16)) != state.Identity ||
                 reader.ReadString() != policyVersion) return basis;
             var cursor = new UsnCursor(reader.ReadString(), reader.ReadUInt64(), reader.ReadInt64());
-            var ids = payload[(int)reader.BaseStream.Position..];
+            var ids = payload[(int)reader.BaseStream.Position..size];
             if (!index.BindIdentities(ids, state.Identity.Value)) return basis;
             index.PendingIds = ids;
             return basis with { RootId = state.Identity, Cursor = cursor, Fork = null };

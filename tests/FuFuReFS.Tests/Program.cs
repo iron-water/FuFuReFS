@@ -100,11 +100,39 @@ static void Portable(DirectoryInfo fixture)
     // DeleteDirectory handles read-only files and does not follow external junctions.
     var roFile = Path.Combine(flatDst, "f0.bin");
     File.SetAttributes(roFile, File.GetAttributes(roFile) | FileAttributes.ReadOnly);
-    var externalKeep = Path.Combine(fixture.FullName, "outside", "keep-delete-test.txt");
+    var outside = Path.Combine(fixture.FullName, "outside");
+    var externalKeep = Path.Combine(outside, "keep-delete-test.txt");
     File.WriteAllText(externalKeep, "safe");
-    DirectoryLink(Path.Combine(flatDst, "ext-link"), Path.Combine(fixture.FullName, "outside"));
+    DirectoryLink(Path.Combine(flatDst, "ext-link"), outside);
+    Reject<OperationCanceledException>(() => ReFS.DeleteDirectory(flatDst, 4, new CancellationToken(true)));
+    Check(File.Exists(roFile) && Directory.GetFiles(flatDst).Length == 200, "cancelled deletion leaves the tree intact");
     ReFS.DeleteDirectory(flatDst, maxParallelism: 4);
     Check(!Directory.Exists(flatDst) && File.ReadAllText(externalKeep) == "safe", "DeleteDirectory removes read-only files without following external links");
+
+    // Collect children from two directories concurrently, then delete their files and a nested link.
+    var mixed = fixture.CreateSubdirectory("delete-mixed");
+    for (int i = 0; i < 6; i++)
+    {
+        var child = mixed.CreateSubdirectory($"parent-{i % 2}").CreateSubdirectory($"子目录-{i}");
+        File.WriteAllText(Path.Combine(child.FullName, "leaf"), "delete");
+        if (i == 0) DirectoryLink(Path.Combine(child.FullName, "outside"), outside);
+    }
+    ReFS.DeleteDirectory(mixed.FullName, maxParallelism: 4);
+    Check(!Directory.Exists(mixed.FullName) && File.ReadAllText(externalKeep) == "safe", "mixed tree deletion finishes before returning and skips nested link targets");
+    if (OperatingSystem.IsWindows())
+    {
+        Directory.CreateDirectory(mixed.FullName);
+        var blocked = Path.Combine(mixed.FullName, "blocked");
+        using (File.Open(blocked, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            try { ReFS.DeleteDirectory(mixed.FullName, 4); throw new InvalidOperationException("Expected locked file deletion to fail"); }
+            catch (IOException) { } // Cleanup callers handle I/O errors directly for small directories.
+        }
+        ReFS.DeleteDirectory(mixed.FullName, 4);
+    }
+    DirectoryLink(mixed.FullName, outside);
+    ReFS.DeleteDirectory(mixed.FullName, maxParallelism: 1);
+    Check(!Directory.Exists(mixed.FullName) && File.ReadAllText(externalKeep) == "safe", "deleting a root link preserves its target");
 
     // SyncDirectory: initial mirror, no-op re-sync, incremental update + stale deletion without touching external links.
     string syncDst = Path.Combine(fixture.FullName, "sync-dst");

@@ -234,72 +234,50 @@ static string Digest(SnapshotStore store, GenerationId id, bool payload, bool in
 
 static string ResolveBash(string? configuredBash, string? configuredEntry)
 {
-    if (!string.IsNullOrWhiteSpace(configuredEntry))
+    if (!string.IsNullOrWhiteSpace(configuredBash))
     {
-        if (!string.IsNullOrWhiteSpace(configuredBash))
+        if (!string.IsNullOrWhiteSpace(configuredEntry))
             throw new ArgumentException("Use PAIR_BASH or PAIR_BASH_ENTRY, not both");
-        string root = Environment.GetEnvironmentVariable("PAIR_GIT_ROOT") is { Length: > 0 } configuredRoot
-            ? configuredRoot : @"C:\Program Files\Git";
-        return configuredEntry.Trim().ToLowerInvariant() switch
-        {
-            "bin" => Path.Combine(root, "bin", "bash.exe"),
-            "usr" or "usr/bin" or @"usr\bin" => Path.Combine(root, "usr", "bin", "bash.exe"),
-            _ => throw new ArgumentException("PAIR_BASH_ENTRY must be bin or usr")
-        };
+        return configuredBash;
     }
-    return string.IsNullOrWhiteSpace(configuredBash) ? @"C:\Program Files\Git\bin\bash.exe" : configuredBash;
+    string root = Environment.GetEnvironmentVariable("PAIR_GIT_ROOT") is { Length: > 0 } configuredRoot
+        ? configuredRoot : @"C:\Program Files\Git";
+    return configuredEntry?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "bin" => Path.Combine(root, "bin", "bash.exe"),
+        "usr" or "usr/bin" or @"usr\bin" => Path.Combine(root, "usr", "bin", "bash.exe"),
+        _ => throw new ArgumentException("PAIR_BASH_ENTRY must be bin or usr")
+    };
 }
 
-// bin/bash.exe is Git's small launcher: it adds MSYSTEM, EXEPATH, PLINK_PROTOCOL and the prefixed Git PATH
-// before exec'ing the real usr/bin/bash.exe. Direct usr/bin/bash.exe saves that launcher process; apply the same
-// environment here so both entry points see identical PATH, MSYSTEM, command resolution and inherited variables.
-static void ApplyFastGitBashEnvironment(ProcessStartInfo start, string bash)
+// Mirror the bin/bash.exe launcher when usr/bin/bash.exe is selected by entry or by explicit path.
+static void ApplyFastGitBashEnvironment(ProcessStartInfo start)
 {
     if (!OperatingSystem.IsWindows()) return;
-    string full = Path.GetFullPath(bash);
-    string? binDir = Path.GetDirectoryName(full);
-    string? usrDir = binDir is null ? null : Path.GetDirectoryName(binDir);
-    string? root = usrDir is null ? null : Path.GetDirectoryName(usrDir);
-    if (binDir is null || usrDir is null || root is null ||
-        !string.Equals(Path.GetFileName(full), "bash.exe", StringComparison.OrdinalIgnoreCase) ||
-        !string.Equals(Path.GetFileName(binDir), "bin", StringComparison.OrdinalIgnoreCase) ||
-        !string.Equals(Path.GetFileName(usrDir), "usr", StringComparison.OrdinalIgnoreCase) ||
-        !File.Exists(Path.Combine(root, "bin", "bash.exe"))) return;
-    string msystem, prefix;
-    if (File.Exists(Path.Combine(root, "ucrt64", "bin", "git.exe"))) (msystem, prefix) = ("UCRT64", "ucrt64");
-    else if (File.Exists(Path.Combine(root, "mingw64", "bin", "git.exe"))) (msystem, prefix) = ("MINGW64", "mingw64");
-    else throw new InvalidOperationException($"Cannot infer the Git Bash environment under {root}");
-    var environment = start.Environment;
-    string inheritedPath = ReadEnvironment(environment, "PATH") ?? "";
-    string? home = ReadEnvironment(environment, "HOME");
-    if (string.IsNullOrEmpty(home)) home = ReadEnvironment(environment, "USERPROFILE");
-    if (string.IsNullOrEmpty(home)) home = (ReadEnvironment(environment, "HOMEDRIVE") ?? "") + (ReadEnvironment(environment, "HOMEPATH") ?? "");
-    string msysBin = Path.Combine(root, prefix, "bin"), usrBin = Path.Combine(root, "usr", "bin");
-    var pathEntries = new List<string> { msysBin, usrBin };
-    if (!string.IsNullOrEmpty(home))
+    string full = Path.GetFullPath(start.FileName);
+    if (!full.EndsWith(@"\usr\bin\bash.exe", StringComparison.OrdinalIgnoreCase)) return;
+    string? root = Directory.GetParent(full)?.Parent?.Parent?.FullName;
+    if (root is null || !File.Exists(Path.Combine(root, @"bin\bash.exe"))) return;
+    string prefix = File.Exists(Path.Combine(root, @"ucrt64\bin\git.exe")) ? "ucrt64" :
+        File.Exists(Path.Combine(root, @"mingw64\bin\git.exe")) ? "mingw64" :
+        throw new InvalidOperationException($"Cannot infer the Git Bash environment under {root}");
+
+    // ProcessStartInfo's Windows environment already compares keys case-insensitively.
+    var env = start.Environment;
+    string? Get(string key) => env.TryGetValue(key, out var value) ? value : null;
+    if (!env.TryGetValue("HOME", out var home))
     {
-        home = home.TrimEnd('\\', '/');
-        pathEntries.Add(home.StartsWith('/') ? home + "/bin" : home + "\\bin");
+        string? profile = Get("HOMEPATH") is { } path ? Get("HOMEDRIVE") + path : null;
+        home = !string.Equals(profile, Environment.SystemDirectory, StringComparison.OrdinalIgnoreCase) &&
+            Directory.Exists(profile) ? profile : Get("USERPROFILE");
+        if (home is not null) env["HOME"] = home;
     }
-    if (inheritedPath.Length > 0) pathEntries.Add(inheritedPath);
-    WriteEnvironment(environment, "PATH", string.Join(';', pathEntries));
-    WriteEnvironment(environment, "MSYSTEM", msystem);
-    WriteEnvironment(environment, "EXEPATH", Path.Combine(root, "bin"));
-    WriteEnvironment(environment, "PLINK_PROTOCOL", "ssh");
-}
-
-static string? ReadEnvironment(IDictionary<string, string?> environment, string name)
-{
-    foreach (var pair in environment)
-        if (string.Equals(pair.Key, name, StringComparison.OrdinalIgnoreCase)) return pair.Value;
-    return null;
-}
-
-static void WriteEnvironment(IDictionary<string, string?> environment, string name, string value)
-{
-    foreach (var key in environment.Keys.Where(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase)).ToArray())
-        environment.Remove(key);
-    environment[name] = value;
+    // The launcher appends a Windows separator even for a POSIX HOME ending in '/'.
+    string homeBin = (home ?? "").TrimEnd('\\') + @"\bin";
+    env["PATH"] = string.Join(';', Path.Combine(root, prefix, "bin"), Path.GetDirectoryName(full), homeBin, Get("PATH"));
+    env["MSYSTEM"] = prefix.ToUpperInvariant();
+    env["EXEPATH"] = Path.Combine(root, "bin");
+    env.TryAdd("PLINK_PROTOCOL", "ssh");
 }
 
 static int RemainingMs(long start, double budget)
@@ -308,26 +286,18 @@ static int RemainingMs(long start, double budget)
     return remaining <= 0 ? 0 : remaining >= int.MaxValue ? int.MaxValue : (int)Math.Ceiling(remaining);
 }
 
-static void StopShellProcess(Process proc, ProcessJob? job)
+static void StopShellProcess(Process proc, ProcessJob? job, Task[] drains)
 {
-    if (job is not null)
+    // Bound cleanup even when the job could not be attached or a pipe holder escaped the tree.
+    long cleanup = Stopwatch.GetTimestamp();
+    if (job?.Terminate() != true && !proc.HasExited)
     {
-        job.Terminate();
-        if (!proc.WaitForExit(5000) && !proc.HasExited) proc.Kill(entireProcessTree: true);
-        proc.WaitForExit();
-        return;
+        try { proc.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) when (proc.HasExited) { }
     }
-    if (!proc.HasExited)
-    {
-        proc.Kill(entireProcessTree: true);
-        proc.WaitForExit();
-    }
-}
-
-static void DrainShellOutput(Task[] drains)
-{
-    try { Task.WaitAll(drains, 5000); }
-    catch (AggregateException) { }
+    proc.WaitForExit(RemainingMs(cleanup, 5));
+    try { Task.WaitAll(drains, RemainingMs(cleanup, 5)); }
+    catch (AggregateException) { } // Preserve the original timeout.
 }
 
 static ShellRun RunShell(string bash, string cwd, string command, double budget)
@@ -335,10 +305,14 @@ static ShellRun RunShell(string bash, string cwd, string command, double budget)
     var start = new ProcessStartInfo(bash) { WorkingDirectory = cwd, UseShellExecute = false,
         RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
         StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false) };
-    foreach (var key in start.Environment.Keys.Where(k => k is "BASH_ENV" or "ENV" or "CDPATH" || k.StartsWith("BASH_FUNC_", StringComparison.Ordinal)).ToArray())
-        start.Environment.Remove(key);
-    start.Environment["MSYS2_ARG_CONV_EXCL"] = "*";
-    ApplyFastGitBashEnvironment(start, bash);
+    var env = start.Environment;
+    foreach (var key in new[] { "PAIR_BASH", "PAIR_BASH_ENTRY", "PAIR_GIT_ROOT", "BASH_ENV", "ENV", "CDPATH",
+        "SHELLOPTS", "BASHOPTS", "MSYS2_ARG_CONV_EXCL" })
+        env.Remove(key);
+    foreach (var key in env.Keys.Where(k => k.StartsWith("BASH_FUNC_", StringComparison.OrdinalIgnoreCase)).ToArray())
+        env.Remove(key);
+    env["MSYS2_ARG_CONV_EXCL"] = "*";
+    ApplyFastGitBashEnvironment(start);
     start.ArgumentList.Add("--noprofile");
     start.ArgumentList.Add("--norc");
     start.ArgumentList.Add("-c");
@@ -350,17 +324,13 @@ static ShellRun RunShell(string bash, string cwd, string command, double budget)
     var stdout = proc.StandardOutput.ReadToEndAsync();
     var stderr = proc.StandardError.ReadToEndAsync();
     Task[] drains = [stdout, stderr];
-    if (!proc.WaitForExit(RemainingMs(t, budget)))
+    bool exited = proc.WaitForExit(RemainingMs(t, budget));
+    // After a shell failure, stop any surviving pipe holders and drain the buffered error.
+    if (exited && proc.ExitCode != 0) job?.Terminate();
+    // Successful commands can still have descendants writing to either pipe. Share the original deadline.
+    if (!exited || !Task.WaitAll(drains, RemainingMs(t, budget)))
     {
-        StopShellProcess(proc, job);
-        DrainShellOutput(drains);
-        throw new TimeoutException("Bash workload exceeded its budget");
-    }
-    // A background descendant can keep stdout/stderr open after bash exits. Hold the same budget for drains.
-    if (!Task.WaitAll(drains, RemainingMs(t, budget)))
-    {
-        StopShellProcess(proc, job);
-        DrainShellOutput(drains);
+        StopShellProcess(proc, job, drains);
         throw new TimeoutException("Bash workload exceeded its budget");
     }
     var elapsed = Since(t);
@@ -428,10 +398,7 @@ sealed class ProcessJob : IDisposable
         return new ProcessJob(handle);
     }
 
-    public void Terminate()
-    {
-        if (handle != IntPtr.Zero) TerminateJobObject(handle, 1);
-    }
+    public bool Terminate() => handle != IntPtr.Zero && TerminateJobObject(handle, 1);
 
     public void Dispose()
     {

@@ -1,0 +1,7 @@
+tasks,capacity,head,strategy,recycle,hits,hit_rate,final_hit,return_rejected,queued_reclaims,cold_rents,pool_built,pool_advanced,pool_evicted,prepare_ms,rent_ms,edit_ms,max_cycle_ms,release_ms,task_total_ms,refill_ms,reclaim_drain_ms,dispose_ms,wall_ms,ready_after_refill,head_bytes,peak_bytes,verified
+5,1,fixed,cold,sync,0,0,False,0,0,5,0,0,0,0,4723.4697,104.9681,51.936,1124.6514,5953.0892,0,7.4231,2.1125,10069.4476,0,10240000,156712960,True
+5,1,advance,cold,sync,0,0,False,0,0,5,0,0,0,0,5076.9195,68.6167,14.9891,1107.5304,6253.0666,0,0.2724,0.054,10717.829,0,10238982,11567104,True
+5,1,fixed,explicit,sync,5,1,True,0,0,0,1,0,0,832.0977,252.9098,47.1273,10.5985,1126.2544,2258.3892,1.1203,0.1911,0.5313,6139.0532,1,10238982,50331648,True
+5,1,advance,explicit,sync,5,1,True,0,0,0,1,5,0,894.232,212.3742,61.8711,13.6227,1341.8351,2510.3124,0.0076,0.2146,0.2804,6662.2824,1,10238982,57868288,True
+5,1,fixed,auto,sync,3,0.6,True,0,0,2,4,0,0,0,2256.4891,128.3792,35.442,2171.935,4556.8033,0.0079,0.144,346.2035,10371.7411,1,10238982,84000768,True
+5,1,advance,auto,sync,0,0,True,0,0,5,1,0,0,0,5308.9706,131.3968,31.9508,2265.8261,7706.1935,1161.2452,0.1792,109.6747,14391.6759,1,10238982,152518656,True
