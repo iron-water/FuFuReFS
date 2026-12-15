@@ -155,7 +155,6 @@ public sealed partial class SnapshotStore
             ct.ThrowIfCancellationRequested();
             var directory = visit.Path;
             string full = Path.Combine(root, directory);
-            ReFS.NoLinks(full);
             scanned++;
             if (index.Children.TryGetValue(directory, out var children)) missing.UnionWith(children);
             DirectoryIdentities.Visit(full, info =>
@@ -172,7 +171,7 @@ public sealed partial class SnapshotStore
                 }
                 else if (old?.Entry.Kind == EntryKind.Directory) removedDirectories.Push(old.Path);
                 Record(relative, info, policy, old);
-            }, ct);
+            }, ct, rejectLinks: true);
             if (children != null)
                 foreach (var child in children)
                     if (missing.Contains(child) && index.Items[child].Entry.Kind == EntryKind.Directory) removedDirectories.Push(child);
@@ -226,6 +225,14 @@ public sealed partial class SnapshotStore
             if (!OperatingSystem.IsWindows()) ReFS.NoLinks(full);
             long start = worker == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
             using var handle = OperatingSystem.IsWindows() ? Native.OpenStoreFile(Native.LongPath(full)) : null;
+            if (handle != null && file.Info.Length is >= 0 and < SmallHashLimit)
+            {
+                if (file.Info.Id is Guid identity && Native.TryFileIdentity(handle) != identity)
+                    throw new IOException("Source replaced during scan: " + file.Path);
+                string small = ReFS.HashSmallPayload(handle, (int)file.Info.Length, ct);
+                worker?.Hashed(start, file.Info.Length);
+                return (small, null);
+            }
             using var input = handle == null ? new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 1)
                 : new FileStream(handle, FileAccess.Read, 1);
             if (file.Info.Id is Guid expected && Native.TryFileIdentity(input.SafeFileHandle) != expected)
@@ -298,19 +305,30 @@ public sealed partial class SnapshotStore
             ? new ParallelCapture(this) : null;
         var scan = Scan(root, previous, index, ct, parallel);
         var (id, rootId, next, updates, missing, incremental, records, _, reason, _, _, _) = scan;
-        int changed = missing.Count + updates.Count(i => !i.Same(index.Items.GetValueOrDefault(i.Path)));
+        // Missing contains only old keys, with every surviving name removed under the store comparer.
+        // When a large tree is entirely renamed/deleted, a new index is both cheaper and independent
+        // of the old identity vector. Payload owners and logical history still point to the old tree.
+        bool replaced = missing.Count >= HashBatchSize && missing.Count == index.Items.Count;
+        bool emptyBase = replaced || index.Items.Count == 0;
+        int changed = missing.Count + (emptyBase ? updates.Count : updates.Count(i => !i.Same(index.Items.GetValueOrDefault(i.Path))));
         // A current-only collection can compact the base of an already-open handle in another process.
         if (previous is { Depth: > 0 } && File.Exists(CutPath(previous.Id))) previous = ReadRevision(previous.Id);
-        bool compact = previous == null || previous.Depth + 1 >= Options.CompactEvery;
-        foreach (string p in missing) index.Set(p, null);
-        foreach (var i in updates) index.Set(i.Path, null);
+        bool compact = previous == null || replaced || previous.Depth + 1 >= Options.CompactEvery;
+        if (emptyBase) index = new DirectoryIndex(updates.Count);
+        else
+        {
+            foreach (string p in missing) index.Set(p, null);
+            foreach (var i in updates) index.Set(i.Path, null);
+        }
         bool inheritsEntries = index.Items.Count != 0;
         foreach (var i in updates) index.Set(i.Path, i);
         if (index.FileCount > Options.MaxFiles || index.Bytes > Options.MaxLogicalBytes)
             throw new NotSupportedException($"Checkpoint exceeds configured limits ({index.FileCount} files, {index.Bytes} bytes).");
+        // A full index has unique names, so an in-place ordinal sort is sufficient. Deltas retain stable ordering.
+        var entries = compact ? index.Items.Values.ToArray() : updates.OrderBy(i => i.Path, StringComparer.Ordinal).ToArray();
+        if (compact) Array.Sort(entries, static (a, b) => string.CompareOrdinal(a.Path, b.Path));
         var revision = new Revision(id, compact ? null : previous!.Id, compact ? 0 : previous!.Depth + 1,
-            next, rootId, Options.PolicyVersion,
-            (compact ? index.Items.Values.AsEnumerable() : updates).OrderBy(i => i.Path, StringComparer.Ordinal).ToArray(),
+            next, rootId, Options.PolicyVersion, entries,
             compact ? [] : missing.Order(StringComparer.Ordinal).ToArray(),
             previous == null ? [] : mergedParent is { } other && other != previous.Id ? [previous.Id, other] : [previous.Id], DateTime.UtcNow);
         // A full rewrite already carries the destination IDs, including a move of the entire tree.

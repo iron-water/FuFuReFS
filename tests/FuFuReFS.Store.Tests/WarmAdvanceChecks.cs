@@ -21,7 +21,9 @@ internal static class WarmAdvanceChecks
             await TamperedAsync(Case(run, "tampered"));
             await CancelledAsync(Case(run, "cancelled"));
             await ConcurrentAsync(Case(run, "concurrent"));
-            await RefillAsync(Case(run, "refill"));
+            await RefillAsync(Case(run, "refill"), competingBuild: true);
+            await RefillAsync(Case(run, "refill-advance"), competingBuild: false);
+            await InterruptedBuildAsync(Case(run, "interrupted-build"));
             await ReclaimAsync(Case(run, "reclaim"));
             Check(true, "all warm advance checks");
         }
@@ -206,7 +208,7 @@ internal static class WarmAdvanceChecks
             "rolling forward builds no replacements and loses no entry");
     }
 
-    private static async Task RefillAsync(string caseDir)
+    private static async Task RefillAsync(string caseDir, bool competingBuild)
     {
         using var started = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
@@ -223,7 +225,7 @@ internal static class WarmAdvanceChecks
                 return EntryPolicy.Track;
             }
         });
-        store.Initialize("main", NewSource(caseDir, 1));
+        store.Initialize("main", NewSource(caseDir, 10));
         using var pool = new WarmPool(store, "main", new() { Capacity = 1, MaxConcurrency = 2 });
         await pool.WarmAsync();
         Volatile.Write(ref block, 1);
@@ -237,12 +239,59 @@ internal static class WarmAdvanceChecks
             File.WriteAllText(Path.Combine(lease.Destination, "f0.txt"), "next");
             lease.Workspace.Checkpoint();
             Check(store.Publish(lease.Workspace, "main", lease.Base).Published, "publish during an automatic refill");
-            Check((await pool.WarmAsync()) is { Built: 1, Ready: 1 }, "an old clone does not reserve a slot for a newer head");
+            if (competingBuild)
+                Check((await pool.WarmAsync()) is { Built: 1, Ready: 1 }, "an old clone does not reserve a slot for a newer head");
         }
         finally { release.Set(); }
-        Check(WaitUntil(() => pool.Snapshot() is { Ready: 1, Built: 2, PendingWarmRequests: 0 }, TimeSpan.FromSeconds(3)) &&
+        Check(WaitUntil(() => pool.Snapshot().PendingWarmRequests == 0, TimeSpan.FromSeconds(3)) &&
+            pool.Snapshot() is { Ready: 1, Built: 2, AdvanceFailed: 0 } &&
+            pool.Snapshot().Advanced == (competingBuild ? 0 : 1) &&
             File.ReadAllText(Path.Combine(WarmEntries(store).Single(), "f0.txt")) == "next",
-            "the discarded automatic clone leaves only the new head ready");
+            competingBuild ? "the competing build keeps its slot" : "the automatic clone catches up in its original slot");
+        using var next = await pool.RentAsync(Path.Combine(caseDir, "next"));
+        Check(next.FromWarmPool && next.Base == store.Head("main") &&
+            File.ReadAllText(Path.Combine(next.Destination, "f0.txt")) == "next" &&
+            File.ReadAllText(Path.Combine(next.Destination, "f9.txt")) == "seed-9", "the next tenant gets the updated tree");
+    }
+
+    // Publish from the serial policy callback after PrepareFork selected the old head. The next Apply
+    // sees the materialized file, so cancellation there exercises the patch, not the initial copy.
+    private static async Task InterruptedBuildAsync(string caseDir)
+    {
+        Action<string>? duringCopy = null;
+        var store = SnapshotStore.Open(Path.Combine(caseDir, "store"), new()
+        {
+            Policy = name => { duringCopy?.Invoke(name); return EntryPolicy.Track; }
+        });
+        var seed = store.Initialize("main", NewSource(caseDir, 10));
+        using var pool = new WarmPool(store, "main", new() { Capacity = 1, AutoRefill = false });
+        using var writer = store.Fork(seed, Path.Combine(caseDir, "writer"));
+        for (int i = 0; i < 3; i++) File.WriteAllText(Path.Combine(writer.Root, $"f{i}.txt"), "new");
+        writer.Checkpoint();
+        duringCopy = _ =>
+        {
+            duringCopy = null;
+            Check(store.Publish(writer, "main", seed).Published, "publish a large change during a build");
+        };
+        Check((await pool.WarmAsync()) is { Built: 0, Advanced: 0, Ready: 0, Evicted: 1 } &&
+            pool.Snapshot() is { Evicted: 1, AdvanceFailed: 0 }, "a build obeys the default advance ratio");
+
+        using var cts = new CancellationTokenSource();
+        File.WriteAllText(Path.Combine(writer.Root, "f0.txt"), "last");
+        writer.Checkpoint();
+        duringCopy = _ =>
+        {
+            var path = WarmEntries(store).Single();
+            Check(store.Publish(writer, "main", writer.Base).Published, "publish a small change during a build");
+            duringCopy = name => { if (File.Exists(Path.Combine(path, name))) cts.Cancel(); };
+        };
+        bool cancelled = false;
+        try { await pool.WarmAsync(1, cts.Token); }
+        catch (OperationCanceledException) { cancelled = true; }
+        duringCopy = null;
+        Check(cancelled && pool.Snapshot() is { Ready: 0, AdvanceFailed: 1, PendingWarmRequests: 0 } &&
+            WarmEntries(store).Length == 0, "cancelling the patch drops the in-flight copy");
+        Check((await pool.WarmAsync()) is { Ready: 1, Built: 1 }, "the next build can claim the cancelled reservation");
     }
 
     private static async Task ReclaimAsync(string caseDir)

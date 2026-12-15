@@ -31,6 +31,10 @@ public sealed record StoreOptions
     public bool CollectTimings { get; init; }
     /// <summary>Maximum entries in the last generation retained for OpenRead and VisitFiles. Zero disables reuse.</summary>
     public int ReadIndexCacheEntries { get; init; } = 65_536;
+    /// <summary>Optional synchronous read-ahead budget per direct Fork, in bytes. Zero (default) disables it.
+    /// Reads whole newly cloned files of at least 8 MiB that fit the remaining budget. Selection among concurrent
+    /// copies is unspecified. Only useful for consumers about to read large files; increases open time and I/O.</summary>
+    public long ForkReadAheadBytes { get; init; }
     /// <summary>Opt in to trusting identity, size and mtime without journal continuity. Can miss same-metadata edits.</summary>
     public bool TrustMetadataOnRescan { get; init; }
     public int MaxFiles { get; init; } = int.MaxValue;
@@ -107,6 +111,7 @@ public sealed partial class SnapshotStore
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxPendingReclaims);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxPendingReclaimBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(options.ReadIndexCacheEntries);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.ForkReadAheadBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(options.MaxLogicalBytes);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CloneOptions.MaxParallelism, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.CloneOptions.CopyBufferBytes, 4096);

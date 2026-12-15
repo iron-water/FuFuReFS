@@ -92,7 +92,7 @@ public sealed partial class SnapshotStore
                     created = true;
                     loaded = (basis, target);
                     tracking = ForkBaseline.Begin(root, basis, target, Options);
-                    Apply(root, new(), target, ct, tracking: tracking);
+                    Apply(root, new(), target, ct, tracking: tracking, readAhead: Options.ForkReadAheadBytes);
                 }
                 ReFS.NoLinks(root);
                 if (prepared != null && prepared != id) throw new IOException("Stale pool entry.");
@@ -140,6 +140,18 @@ public sealed partial class SnapshotStore
             })) throw new IOException("Workspace changed during update: " + item.Path);
     }
 
+    private static bool TryReserveRead(ref long budget, long bytes)
+    {
+        long remaining = Volatile.Read(ref budget);
+        while (remaining >= bytes)
+        {
+            long observed = Interlocked.CompareExchange(ref budget, remaining - bytes, remaining);
+            if (observed == remaining) return true;
+            remaining = observed;
+        }
+        return false;
+    }
+
     // Each reservation persists an owner's rotation state. Share these reservations across deferred copy batches.
     internal Dictionary<string, string> ReserveCopies(IEnumerable<Item> files, uint cluster, CancellationToken ct)
     {
@@ -155,7 +167,8 @@ public sealed partial class SnapshotStore
     }
 
     internal int Apply(string root, DirectoryIndex before, DirectoryIndex after, CancellationToken ct,
-        IReadOnlyDictionary<string, string>? reservations = null, bool privateCopy = false, ForkBaseline? tracking = null)
+        IReadOnlyDictionary<string, string>? reservations = null, bool privateCopy = false, ForkBaseline? tracking = null,
+        long readAhead = 0)
     {
         using var meter = Measure(StorePhase.Apply);
         // Never recursively delete a directory during restore. An ignored or newly created child blocks removal.
@@ -223,6 +236,12 @@ public sealed partial class SnapshotStore
                         i.Attributes & PortableFlags);
                     tracking?.Copied(i.Path, worker.Copier.DestinationId, worker.Copier.SourceReadOnly);
                     worker.Meter?.Copied(start, report);
+                    if (report.ClonedBytes >= 8L * 1024 * 1024 && TryReserveRead(ref readAhead, i.Entry.Length))
+                    {
+                        // Read the newly created file, not its immutable source. Finish before handing it out.
+                        worker.Copier.ReadAhead(file, i.Entry.Length, ct);
+                        if (worker.Meter != null) worker.Meter.ReadAheadBytes += i.Entry.Length;
+                    }
                     if (!OperatingSystem.IsWindows() && i.Entry.Mode is { } mode) File.SetUnixFileMode(file, mode);
                     return worker;
                 }, worker =>

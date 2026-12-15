@@ -86,7 +86,7 @@ COMMIT_FIELDS = ('case', 'size', 'cycle', 'stage', 'exec_ms', 'commit_ms', 'chec
                  'scanned_directories', 'changed_paths')
 PHASE_FIELDS = ('case', 'size', 'operation', 'cycle', 'phase', 'calls', 'wall_ms', 'parallel_worker_ms',
                 'hash_ms', 'copy_ms', 'hashed_bytes', 'cloned_bytes', 'copied_bytes', 'reference_limit_fallbacks',
-                'journal_records', 'fallback_count', 'fallback_reason')
+                'read_ahead_bytes', 'journal_records', 'fallback_count', 'fallback_reason')
 
 
 def fr1_reads(row):
@@ -118,11 +118,18 @@ def diagnostics(out, receipts):
     """Expand FuFuReFS receipts only. Older runs cannot supply the split or Store counters."""
     commits, phases, reads = [], [], []
     seen = set()
+    budget = None
     for row in receipts:
         init = 'group' in row
         key = ('Init', row['group']) if init else (row['case'], row['size'])
         require(key not in seen and row['verified'] and (init or row['ok']), f'Bad or duplicate receipt {key}')
         seen.add(key)
+        if not init:
+            current = row.get('read_ahead_budget', 0)
+            require(type(current) is int and 0 <= current <= 2**63 - 1 and (budget is None or current == budget),
+                    f'{key}: invalid or mixed read-ahead budget')
+            budget = current
+        used = 0
         cycles = [] if init else row['cycles']
         expected = 0 if init or key[0] == 'FR1' else 20 if key[0] == 'W2' else 1
         require(len(cycles) == expected, f'{key}: invalid cycle count')
@@ -145,9 +152,15 @@ def diagnostics(out, receipts):
                 require(math.isclose(math.fsum(c[field] for c in cycles), row[field], abs_tol=1e-6),
                         f'{key}: inconsistent {field}')
         for sample in row.get('phases') or []:
+            sample = {'read_ahead_bytes': 0, **sample}  # Earlier versions do not read ahead.
             require(set(sample) == set(PHASE_FIELDS[2:]), f'{key}: invalid phase fields')
             require(sample['calls'] > 0 and all(math.isfinite(sample[k]) and sample[k] >= 0
                     for k in PHASE_FIELDS[5:-1]), f'{key}: invalid phase counters')
+            prefetched = sample['read_ahead_bytes']
+            require(type(prefetched) is int and (not prefetched or (not init and sample['operation'] == 'open'
+                    and sample['phase'] == 'Apply')), f'{key}: invalid read-ahead phase')
+            used += prefetched
+            require(used <= (budget or 0), f'{key}: read-ahead exceeded budget')
             cycle = sample['cycle']
             if sample['operation'] == 'commit':
                 require(isinstance(cycle, int) and 1 <= cycle <= expected, f'{key}: invalid phase cycle')

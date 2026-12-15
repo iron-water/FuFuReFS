@@ -4,6 +4,12 @@
 
 [冷分叉和大文件回读](results/2026-12-15-next/README.md) · [轮换、并行校验和新一轮对照](results/2026-12-15-parity/README.md)
 
+## 2026-12-15 第八轮
+
+[默认结果与失败项](results/2026-12-15-parity08/README.md) · [逐项变化](results/2026-12-15-parity08/parity.csv) · [同一驱动交错](results/2026-12-15-parity08/control.csv) · [显式预读](results/2026-12-15-parity08/read-ahead.csv)
+
+默认组 10/27 较快，完整工作区几何平均比 1.303，去掉执行为 1.021，三组导入均较慢。相同旧驱动只换库的 15 行交错组，整轮 B/A 为 1.021，不能据跨平台成绩断言库普遍加速。用下方 `parity.py` 复算时将输入目录依次改为 `2026-12-15-parity` 和 `2026-12-15-parity08`。
+
 ## 2026-12-15 逐项对照
 
 [默认结果](results/2026-12-15-parity/paired.csv) · [前后两轮](results/2026-12-15-parity/parity.csv) · [分阶段](results/2026-12-15-parity/parity-phases.csv) · [W2](results/2026-12-15-parity/parity-w2.csv) · [未完成的首轮](results/2026-12-15-parity/first-attempt.csv)
@@ -36,6 +42,8 @@ python -B benchmarks/LayerPair/parity.py "$results/2026-12-15-next/delivery" "$r
 `layer_host.py` 校验上游 runner 摘要，在专属临时目录的副本里调整 `run_workspace_one_shot` 和 `run_repeat_cycles`。它省去沙箱建立和机器迁移，改用 `workspace mount --host`，调用者为 `bench`，加 `--json` 适配本机版本。保留原四阶段计时，`run_store_call` 保持原样。导出验证和等待主机 daemon 空闲都在计时外。每项独占新建的 Store。上游默认使用 Docker，本地变体只适用于宿主对照。
 
 `Program.cs` 直接调用当前工作树的 `FuFuReFS.Store`。双方用相同 Bash 指令，Windows 用 Git Bash，并将 `python3` 映射到本机 `python.exe`。工作区采用完整 `Fork`，提交包括 `Checkpoint`、`Publish`，关闭包括删除物化目录。W2 的 20 次更新保持工作区打开。CSV 中的 `*_total_ms` 是同一行打开、执行、提交、关闭四项之和，FR1 仅计读取。建库和分支初始化列在 `*_prep_ms`。`fufu_over_layer` 为两者总耗时相除。`fufu_hashed` 是扫描时哈希的文件数，不含暂存再校验。`fufu_incremental` 统计增量检查点次数。
+
+第八轮驱动在 Windows 已有控制台时复用控制台，否则仍以无窗口方式运行。每次命令保留独立进程、Job、stdout/stderr 管道与超时清理。T1–T3 不接受非空错误输出，T3 还要求最后的 `find | wc` 条目数为 1,011 或 10,101。W2 在打开工作区后开始 15 秒共享周期预算，每次启动只给剩余时间，提交后再检查截止时间；这不是对同步存储 API 的强制中断，也不同于上游从挂载前开始的截止时间。打开和销毁均仍计入整组结果。
 
 ## 仅复算已有数据
 
@@ -86,7 +94,9 @@ try {
 
 `Scan.hashed_bytes` 是扫描时实际哈希的文件内容。`Save.hashed_bytes` 是新写入暂存文件的复核量。`Apply` 单列替换前验证。`cloned_bytes`、`copied_bytes` 取自每次成功复制的回执，`reference_limit_fallbacks` 记录引用上限回退。`journal_records` 来自卷日志，包含工作区外记录。初次建库或目标身份不匹配导致的全扫也有原因记录。
 
-`wall_ms` 是阶段调用的墙钟时间之和。`ReserveCopies`、`Preflight`、`CopyFiles` 嵌套在 `Apply` 内；单个大文件增量提交时 `Save` 可能与 `Scan` 重叠。不得把这些阶段直接加总。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。
+`PAIR_READ_AHEAD_BYTES` 是单次直接 `Fork` 共享的同步预读字节上限，非负十进制整数，未设置或 `0` 表示关闭。只对已克隆至少 8 MiB 且整个文件能放入剩余预算的目标生效。文件间的选择顺序未指定。费用包含在打开中；配合 `PAIR_TIMINGS=1` 查看 `Apply.read_ahead_bytes`，该数不计入哈希或复制。续跑要求 `read_ahead_budget` 一致，历史缺失值按 0 处理。对照默认配置前清除该变量。
+
+`wall_ms` 是阶段调用的墙钟时间之和。`ReserveCopies`、`Preflight`、`CopyFiles` 嵌套在 `Apply` 内；单个大文件增量提交时 `Save` 可能与 `Scan` 重叠，批量复制时 `Save` 也可能与 `PublishManifest` 的清单编码和刷盘重叠。不得把这些阶段直接加总。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。
 
 ### 测量分叉与首次提交
 

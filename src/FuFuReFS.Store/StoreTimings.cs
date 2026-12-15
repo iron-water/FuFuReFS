@@ -4,7 +4,8 @@ namespace FuFuReFS.Store;
 
 /// <summary>Save covers staging file data. PublishManifest covers manifest publication.
 /// ReserveCopies, Preflight and CopyFiles are nested within Apply. For a large single-file edit Save
-/// can overlap Scan. Do not sum overlapping or nested wall times.</summary>
+/// can overlap Scan. Bulk Save may overlap manifest encoding in PublishManifest. Do not sum
+/// overlapping or nested wall times.</summary>
 public enum StorePhase { Scan, Save, Apply, LoadIndex, PublishManifest, ValidateReadIndex, BindFork, ReserveCopies, Preflight, CopyFiles }
 
 /// <summary>Totals for one phase. WallTime sums elapsed time per call. ParallelWorkerTime sums elapsed time
@@ -12,7 +13,11 @@ public enum StorePhase { Scan, Save, Apply, LoadIndex, PublishManifest, Validate
 /// HashedBytes counts file payloads (scan, staging verification or apply validation), excluding manifest checksums.</summary>
 public sealed record StorePhaseTiming(StorePhase Phase, long Calls, TimeSpan WallTime, TimeSpan ParallelWorkerTime,
     TimeSpan HashTime, TimeSpan CopyTime, long HashedBytes, long ClonedBytes, long CopiedBytes,
-    long ReferenceLimitFallbacks, long JournalRecords, long FallbackCount, string? LastFallbackReason);
+    long ReferenceLimitFallbacks, long JournalRecords, long FallbackCount, string? LastFallbackReason)
+{
+    /// <summary>Bytes read after block cloning. Charged to Apply, not to copied or hashed bytes.</summary>
+    public long ReadAheadBytes { get; init; }
+}
 
 public sealed partial class SnapshotStore
 {
@@ -39,7 +44,7 @@ public sealed partial class SnapshotStore
     private class FileMeter
     {
         internal readonly long Start = Stopwatch.GetTimestamp();
-        internal long HashTicks, CopyTicks, HashedBytes, ClonedBytes, CopiedBytes, ReferenceLimitFallbacks;
+        internal long HashTicks, CopyTicks, HashedBytes, ClonedBytes, CopiedBytes, ReadAheadBytes, ReferenceLimitFallbacks;
 
         internal string Hash(string path, CancellationToken ct)
         {
@@ -68,6 +73,7 @@ public sealed partial class SnapshotStore
     {
         private long workerTicks;
         internal long JournalRecords;
+        internal TimeSpan PriorWork;
         internal string? FallbackReason;
 
         internal void AddWorker(FileMeter worker)
@@ -81,13 +87,14 @@ public sealed partial class SnapshotStore
                 HashedBytes += worker.HashedBytes;
                 ClonedBytes += worker.ClonedBytes;
                 CopiedBytes += worker.CopiedBytes;
+                ReadAheadBytes += worker.ReadAheadBytes;
                 ReferenceLimitFallbacks += worker.ReferenceLimitFallbacks;
             }
         }
 
         public void Dispose()
         {
-            var elapsed = Stopwatch.GetElapsedTime(Start);
+            var elapsed = PriorWork + Stopwatch.GetElapsedTime(Start);
             lock (results)
             {
                 var old = results.GetValueOrDefault(phase);
@@ -98,7 +105,8 @@ public sealed partial class SnapshotStore
                     (old?.HashedBytes ?? 0) + HashedBytes, (old?.ClonedBytes ?? 0) + ClonedBytes,
                     (old?.CopiedBytes ?? 0) + CopiedBytes, (old?.ReferenceLimitFallbacks ?? 0) + ReferenceLimitFallbacks,
                     (old?.JournalRecords ?? 0) + JournalRecords, (old?.FallbackCount ?? 0) + (FallbackReason == null ? 0 : 1),
-                    FallbackReason ?? old?.LastFallbackReason);
+                    FallbackReason ?? old?.LastFallbackReason)
+                    { ReadAheadBytes = (old?.ReadAheadBytes ?? 0) + ReadAheadBytes };
             }
         }
     }

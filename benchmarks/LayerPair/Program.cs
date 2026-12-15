@@ -46,6 +46,12 @@ static bool Flag(string name, bool fallback = false) => Environment.GetEnvironme
 bool probeReads = Flag("PAIR_FR1_PROBE");
 var options = new StoreOptions { CollectTimings = Flag("PAIR_TIMINGS") || probeReads };
 if (!Flag("PAIR_READ_CACHE", true)) options = options with { ReadIndexCacheEntries = 0 };
+if (Environment.GetEnvironmentVariable("PAIR_READ_AHEAD_BYTES") is { Length: > 0 } setting)
+{
+    if (!long.TryParse(setting, NumberStyles.None, CultureInfo.InvariantCulture, out long budgetBytes))
+        throw new ArgumentException("PAIR_READ_AHEAD_BYTES must be a nonnegative integer");
+    options = options with { ForkReadAheadBytes = budgetBytes };
+}
 if (args is ["fr1-reopen", var db])
 {
     Fr1Probe.Reopen(db, options);
@@ -112,7 +118,8 @@ if (Environment.GetEnvironmentVariable("PAIR_COMPLETED") is { Length: > 0 } pref
         var done = JsonSerializer.Deserialize<Result>(line, json)!;
         if (skip >= jobs.Length) throw new InvalidDataException("Completed rows exceed the plan");
         var wanted = jobs[skip++];
-        if (!done.ok || !done.verified || done.Case != wanted.Case || done.Size != wanted.Size ||
+        if (!done.ok || !done.verified || done.read_ahead_budget != options.ForkReadAheadBytes ||
+            done.Case != wanted.Case || done.Size != wanted.Size ||
             done.before != wanted.Before || done.after != wanted.After)
             throw new InvalidDataException("Completed rows do not match the plan");
     }
@@ -123,7 +130,8 @@ bool passed = true;
 foreach (var job in jobs)
 {
     string root = Directory.CreateDirectory(Path.Combine(parent, "row-" + Guid.NewGuid().ToString("N"))).FullName;
-    var output = new Result(job.Case, job.Size) { phases = options.CollectTimings ? new PhaseLog() : null };
+    var output = new Result(job.Case, job.Size) { phases = options.CollectTimings ? new PhaseLog() : null,
+        read_ahead_budget = options.ForkReadAheadBytes };
     try
     {
         string basePath = Path.Combine(root, "db"), tree = Path.Combine(inputs, job.Input);
@@ -156,15 +164,26 @@ foreach (var job in jobs)
                 output.binding_bytes = new FileInfo(Directory.EnumerateFiles(Path.Combine(basePath, "workspaces"), "*.json").Single()).Length;
             output.exec_ms = output.commit_ms = 0;
             int cycles = job.Case == "W2" ? 20 : 1;
+            long cyclesStart = Stopwatch.GetTimestamp();
             for (int i = 1; i <= cycles; ++i)
             {
                 var command = job.Case == "W2" ? job.Command.Replace("{i}", i.ToString()) : job.Command;
-                double exec = RunShell(bash, ws.Root, command, job.Budget).ElapsedMs;
+                double remaining = cycles == 1 ? job.Budget : job.Budget - Stopwatch.GetElapsedTime(cyclesStart).TotalSeconds;
+                if (remaining <= 0) throw new TimeoutException("Workspace cycle budget expired");
+                var shell = RunShell(bash, ws.Root, command, remaining);
+                double exec = shell.ElapsedMs;
+                // A pipeline may report success even if find or du failed. The final tree alone cannot prove a read.
+                if (job.Case is "T1" or "T2" or "T3" && !string.IsNullOrWhiteSpace(shell.Stderr))
+                    throw new InvalidDataException("Read workload emitted errors: " + shell.Stderr);
+                if (job.Case == "T3" && shell.Stdout.TrimEnd().Split('\n')[^1].Trim() != (job.Size == "1k" ? "1011" : "10101"))
+                    throw new InvalidDataException("Wrong entry count from find | wc");
                 start = Stopwatch.GetTimestamp();
                 var checkpoint = ws.Checkpoint();
                 long split = Stopwatch.GetTimestamp();
                 var published = store.Publish(ws, "lane", head);
                 long end = Stopwatch.GetTimestamp();
+                if (cycles > 1 && Stopwatch.GetElapsedTime(cyclesStart, end).TotalSeconds > job.Budget)
+                    throw new TimeoutException("Workspace cycle budget expired");
                 var commit = Ms(start, end);
                 output.phases?.Collect(store, "commit", i);
                 if (!published.Published || published.WorkspaceUpdateError != null || published.Head != checkpoint.Id)
@@ -303,10 +322,11 @@ static void StopShellProcess(Process proc, ProcessJob? job, Task[] drains)
 static ShellRun RunShell(string bash, string cwd, string command, double budget)
 {
     var start = new ProcessStartInfo(bash) { WorkingDirectory = cwd, UseShellExecute = false,
-        RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
+        // Use the existing host console when available. Keep both pipes, a fresh process and a fresh Job.
+        RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = !ProcessJob.CanShareConsole,
         StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false) };
     var env = start.Environment;
-    foreach (var key in new[] { "PAIR_BASH", "PAIR_BASH_ENTRY", "PAIR_GIT_ROOT", "BASH_ENV", "ENV", "CDPATH",
+    foreach (var key in new[] { "PAIR_BASH", "PAIR_BASH_ENTRY", "PAIR_GIT_ROOT", "PAIR_READ_AHEAD_BYTES", "BASH_ENV", "ENV", "CDPATH",
         "SHELLOPTS", "BASHOPTS", "MSYS2_ARG_CONV_EXCL" })
         env.Remove(key);
     foreach (var key in env.Keys.Where(k => k.StartsWith("BASH_FUNC_", StringComparison.OrdinalIgnoreCase)).ToArray())
@@ -353,6 +373,7 @@ sealed record Result(string Case, string Size)
     public double? commit_ms { get; set; }
     public double? unmount_ms { get; set; }
     public double? call_ms { get; set; }
+    public long read_ahead_budget { get; set; }
     public long? binding_bytes { get; set; }
     public long? first_manifest_bytes { get; set; }
     public string? before { get; set; }
@@ -366,6 +387,10 @@ sealed record Result(string Case, string Size)
 // A job object makes cleanup of grandchildren independent of their momentary parent and kills pipe holders on close.
 sealed class ProcessJob : IDisposable
 {
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern uint GetConsoleCP();
+    internal static bool CanShareConsole => OperatingSystem.IsWindows() && GetConsoleCP() != 0;
+
     const uint ExtendedLimitInformationClass = 9;
     const uint KillOnJobClose = 0x2000;
     IntPtr handle;
@@ -461,6 +486,7 @@ sealed class PhaseLog : List<object>
                 wall_ms = t.WallTime.TotalMilliseconds, parallel_worker_ms = t.ParallelWorkerTime.TotalMilliseconds,
                 hash_ms = t.HashTime.TotalMilliseconds, copy_ms = t.CopyTime.TotalMilliseconds,
                 hashed_bytes = t.HashedBytes, cloned_bytes = t.ClonedBytes, copied_bytes = t.CopiedBytes,
+                read_ahead_bytes = t.ReadAheadBytes,
                 reference_limit_fallbacks = t.ReferenceLimitFallbacks, journal_records = t.JournalRecords,
                 fallback_count = t.FallbackCount, fallback_reason = t.LastFallbackReason });
     }

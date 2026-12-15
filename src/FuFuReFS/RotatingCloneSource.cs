@@ -94,6 +94,9 @@ public static partial class ReFS
         NoLinks(parent);
         while (parts.TryPop(out var next))
         {
+            // A single open-if checks every component in the kernel. Walking the whole chain
+            // again for every new child makes staging a deep subtree quadratic in path probes.
+            if (OperatingSystem.IsWindows() && Native.TryEnsureStoreDirectory(next)) continue;
             Directory.CreateDirectory(next);
             NoLinks(next);
         }

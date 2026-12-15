@@ -48,22 +48,17 @@ internal static class Rotation
         if (!Directory.Exists(files)) throw new DirectoryNotFoundException("Generation directory has no files area: " + root);
 
         // Validate each physical source once, but charge every destination against its clone limit.
-        var works = new List<Work>();
-        var seen = new Dictionary<string, Work>(ReFS.PathComparer);
+        items.TryGetNonEnumeratedCount(out int count);
+        var works = new List<Work>(count);
+        var seen = new Dictionary<string, Work>(count, ReFS.PathComparer);
         foreach (var item in items)
         {
-            string input = item.SourcePath;
-            ArgumentException.ThrowIfNullOrWhiteSpace(input);
-            if (Path.IsPathRooted(input)) throw new ArgumentException("Expected a generation-relative path: " + input, nameof(items));
-            if (input.EndsWith(Path.DirectorySeparatorChar) || input.EndsWith(Path.AltDirectorySeparatorChar))
-                throw new ArgumentException("Expected a file path, not a directory: " + input, nameof(items));
-            string path = Path.GetFullPath(Path.Combine(files, input));
-            if (!ReFS.Within(path, files)) throw new ArgumentException("Path escapes the generation files area: " + input, nameof(items));
-            string key = Path.GetRelativePath(files, path);
-            if (key == ".") throw new ArgumentException("Expected a file path: " + input, nameof(items));
+            // Validate each component before joining. CheckedRelative rejects rooted names, dots,
+            // empty segments and alternate streams without two full-path round trips per owner.
+            string key = ReFS.CheckedRelative(item.SourcePath);
             if (!seen.TryGetValue(key, out Work? work))
             {
-                work = new Work(key, path);
+                work = new Work(key, Path.Combine(files, key));
                 seen.Add(key, work);
                 works.Add(work);
             }
@@ -89,6 +84,8 @@ internal static class Rotation
             token = state.Token;
             try
             {
+                state.Files.EnsureCapacity(works.Count);
+                sources.EnsureCapacity(checked(sources.Count + count));
                 ReadBatchIdentities(works, ct);
                 foreach (Work work in works)
                 {

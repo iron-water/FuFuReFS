@@ -13,6 +13,7 @@ internal static class WarmReturnChecks
         {
             await AdoptionAsync(root);
             await EmptyAdoptionAsync(root);
+            await FreshAdvanceAsync(root);
         }
     }
 
@@ -182,6 +183,39 @@ internal static class WarmReturnChecks
         using (var d = await pool.RentAsync(path))
             Check(!d.FromWarmPool && !File.Exists(Path.Combine(path, "extra")) && File.ReadAllText(file) == "base",
                 "a recycled entry with an unknown file is dropped at adoption");
+    }
+
+    // A clone's creation records must be checked before they can become a retained identity vector.
+    private static async Task FreshAdvanceAsync(string root)
+    {
+        string caseDir = Path.Combine(root, "fresh-advance");
+        string source = Directory.CreateDirectory(Path.Combine(caseDir, "source")).FullName;
+        for (int i = 0; i < 10; i++) File.WriteAllText(Path.Combine(source, $"f{i}"), "base");
+        var store = SnapshotStore.Open(Path.Combine(caseDir, "store"));
+        var seed = store.Initialize("main", source);
+        using var pool = new WarmPool(store, "main", new() { AutoRefill = false, Capacity = 2 });
+        await pool.WarmAsync(2);
+        string changed = Path.Combine(WarmEntries(store).First(), "f1");
+        var stamp = File.GetLastWriteTimeUtc(changed);
+        File.WriteAllText(changed, "leak");
+        File.SetLastWriteTimeUtc(changed, stamp);
+        using var writer = store.Fork(seed, Path.Combine(caseDir, "writer"));
+        File.WriteAllText(Path.Combine(writer.Root, "f0"), "head");
+        writer.Checkpoint();
+        Check(store.Publish(writer, "main", seed).Published, "advance while fresh clones are idle");
+        var report = await pool.WarmAsync();
+        Check(report is { Advanced: 1, Evicted: 1, Built: 1 } && pool.Snapshot().AdvanceFailed == 1,
+            "the creation journal rejects a same-stamp edit of a retained file");
+        // The successfully advanced entry is queued before its freshly rebuilt sibling.
+        using var tenant = await pool.RentAsync(Path.Combine(caseDir, "rent"));
+        string retained = Path.Combine(tenant.Destination, "f1");
+        Check(tenant.FromWarmPool && File.ReadAllText(Path.Combine(tenant.Destination, "f0")) == "head" &&
+            File.ReadAllText(retained) == "base", "only a verified advanced clone is delivered");
+        File.WriteAllText(retained, "edit");
+        File.SetLastWriteTimeUtc(retained, stamp);
+        Check(tenant.Workspace.Checkpoint() is { Incremental: true, HashedFiles: 1, ChangedPaths: 1 },
+            "an advanced fresh clone keeps incremental tracking after a same-stamp edit");
+        Check(tenant.ReturnForReuse(), "the advanced fresh clone can be explicitly returned");
     }
 
     private static async Task EmptyAdoptionAsync(string root)

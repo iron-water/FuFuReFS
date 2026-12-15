@@ -203,6 +203,25 @@ class DerivedTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'split'):
             diagnostics(out, [receipt])
 
+    def test_read_ahead_budget(self):
+        phase = dict(operation='open', cycle=None, phase='Apply', calls=1, wall_ms=1, parallel_worker_ms=1,
+                     hash_ms=0, copy_ms=1, hashed_bytes=0, cloned_bytes=8388608, copied_bytes=7,
+                     read_ahead_bytes=8388615, reference_limit_fallbacks=0, journal_records=0,
+                     fallback_count=0, fallback_reason=None)
+        cycle = dict(cycle=1, exec_ms=1, commit_ms=1, incremental=True, hashedFiles=1, reusedHashes=0,
+                     scannedDirectories=0, changedPaths=1, fallbackReason=None)
+        row = dict(case='E1', size='100 MiB', verified=True, ok=True, cycles=[cycle], exec_ms=1,
+                   commit_ms=1, phases=[phase], read_ahead_budget=8388615)
+        out = self.root / 'read-ahead'
+        diagnostics(out, [row])
+        self.assertEqual(read_table(out / 'phases.csv')[0]['read_ahead_bytes'], '8388615')
+        with self.assertRaisesRegex(ValueError, 'exceeded'):
+            diagnostics(out, [dict(row, read_ahead_budget=8388614)])
+        with self.assertRaisesRegex(ValueError, 'mixed'):
+            diagnostics(out, [row, dict(row, case='E2', read_ahead_budget=0)])
+        with self.assertRaisesRegex(ValueError, 'invalid read-ahead phase'):
+            diagnostics(out, [dict(row, phases=[dict(phase, phase='Save')])])
+
     def test_fr1_probe(self):
         digest = 'a' * 64
         hit = dict(call_ms=1, file_sha256=digest, loads=0, validations=1)

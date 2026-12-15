@@ -6,10 +6,10 @@ using System.Text.Json;
 namespace FuFuReFS.Store;
 
 // Mutable only inside one workspace's serialized checkpoint operation. Reopen replays a bounded journal.
-internal sealed class DirectoryIndex
+internal sealed class DirectoryIndex(int capacity = 0)
 {
-    internal Dictionary<string, Item> Items { get; } = new(ReFS.PathComparer);
-    internal Dictionary<Guid, string> Names { get; private set; } = [];
+    internal Dictionary<string, Item> Items { get; } = new(capacity, ReFS.PathComparer);
+    internal Dictionary<Guid, string> Names { get; private set; } = new(capacity);
     internal Dictionary<string, HashSet<string>> Children { get; } = new(ReFS.PathComparer);
     internal bool Ambiguous { get; private set; }
     private TreeManifest? tree;
@@ -135,7 +135,7 @@ public sealed partial class SnapshotStore
             if (r.StorageParent is not { } parent) break;
             r = ReadManifest(parent, false, out _, proof);
         }
-        var index = new DirectoryIndex();
+        var index = new DirectoryIndex(chain.Peek().Updates.Length);
         foreach (var part in chain)
         {
             if (part.Fork is { ParentIds: { } ids } fork && (part.StorageParent == null || !index.BindIdentities(ids, fork.RootId)))
@@ -199,10 +199,13 @@ public sealed partial class SnapshotStore
     }
 
     // Staging keeps partial generations invisible. Only explicit history truncation rewrites a published v2 manifest.
-    private byte[] Save(Revision revision, string root, CancellationToken ct, ParallelCapture? parallel) =>
-        Stage(revision.Id, stage =>
+    private byte[] Save(Revision revision, string root, CancellationToken ct, ParallelCapture? parallel)
+    {
+        var files = revision.Updates.Where(i => i.Owner == revision.Id && i.Path != parallel?.PreparedPath).ToArray();
+        int workers = Options.CloneOptions.MaxParallelism;
+        bool overlap = files.Length >= HashBatchSize && workers >= 4;
+        return Stage(revision.Id, stage =>
         {
-            var files = revision.Updates.Where(i => i.Owner == revision.Id && i.Path != parallel?.PreparedPath).ToArray();
             using var meter = parallel?.PreparedPath != null && files.Length == 0 ? null : Measure(StorePhase.Save);
             if (files.Length == 0) return revision;
 
@@ -230,7 +233,7 @@ public sealed partial class SnapshotStore
             }
             try
             {
-                Parallel.ForEach(files, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Options.CloneOptions.MaxParallelism },
+                Parallel.ForEach(files, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = overlap ? workers - 1 : workers },
                     () => (Copier: new ReFS.ManifestCopyWorker(cluster, options), Meter: meter == null ? null : new FileMeter()),
                     (item, _, worker) =>
                     {
@@ -247,8 +250,10 @@ public sealed partial class SnapshotStore
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
             }
             return revision;
-        }, ct, parallel) ?? throw new InvalidOperationException("Checkpoint did not produce a manifest.");
+        }, ct, parallel, overlap ? revision : null) ?? throw new InvalidOperationException("Checkpoint did not produce a manifest.");
+    }
 
+    private const int SmallHashLimit = 64 * 1024;
     private static int HashBufferSize(long length) => OperatingSystem.IsWindows() && length >= 8L * 1024 * 1024
         ? 1024 * 1024 : 128 * 1024;
 
@@ -276,30 +281,63 @@ public sealed partial class SnapshotStore
         long hashStart = meter == null ? 0 : Stopwatch.GetTimestamp();
         if (handle != null) Native.SeekBegin(handle, 0);
         using var data = handle == null ? new FileStream(dest, FileMode.Open, FileAccess.Read, FileShare.Read, 1)
-            : new FileStream(handle, FileAccess.Read, 1);
-        // Larger reads amortize the cost of walking newly cloned extents. Keep small and portable copies lean.
-        int bufferBytes = HashBufferSize(report.ClonedBytes);
-        string digest = ReFS.HashFile(data, ct, out long bytes, bufferBytes);
+            : item.Entry.Length is >= 0 and < SmallHashLimit ? null : new FileStream(handle, FileAccess.Read, 1);
+        long bytes = item.Entry.Length;
+        string digest = data == null ? ReFS.HashSmallPayload(handle!, (int)bytes, ct)
+            : ReFS.HashFile(data, ct, out bytes, HashBufferSize(report.ClonedBytes));
         meter?.Hashed(hashStart, bytes);
         if (bytes != item.Entry.Length)
             throw new IOException("File changed during checkpoint: " + item.Path);
-        if (handle != null) File.SetAttributes(handle, File.GetAttributes(handle) | FileAttributes.ReadOnly);
+        if (handle != null)
+        {
+            var flags = (File.GetAttributes(handle) & ~FileAttributes.Normal) | FileAttributes.ReadOnly;
+            Native.SetLastWriteTime(handle, new DateTime(item.Entry.LastWriteUtcTicks, DateTimeKind.Utc).ToFileTimeUtc(), flags);
+        }
         else File.SetAttributes(dest, File.GetAttributes(dest) | FileAttributes.ReadOnly);
         return digest;
     }
 
-    private byte[]? Stage(GenerationId id, Func<string, Revision?> build, CancellationToken ct, ParallelCapture? parallel = null)
+    private byte[]? Stage(GenerationId id, Func<string, Revision?> build, CancellationToken ct,
+        ParallelCapture? parallel = null, Revision? ready = null)
     {
         string path = Generation(id), stage = path + ".building";
         ReFS.NoLinks(Path.GetDirectoryName(stage)!);
         if (parallel?.TakeStage(stage) != true) Native.NewDirectory(stage);
         try
         {
-            var revision = build(stage);
-            if (revision == null) return null;
+            string manifest = Path.Combine(stage, "manifest.bin");
+            byte[]? digest = null;
+            TimeSpan encoding = default;
+            Revision? revision;
+            if (ready == null)
+            {
+                revision = build(stage);
+                if (revision == null) return null;
+            }
+            else
+            {
+                // All source digests are known. Encode the frozen revision alongside copy + readback,
+                // in the same private tree. Both writers must drain before either rename or cleanup.
+                revision = ready;
+                try
+                {
+                    Parallel.Invoke(new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = 2 },
+                        () => build(stage), () =>
+                        {
+                            long start = Stopwatch.GetTimestamp();
+                            digest = WriteManifest(manifest, ready);
+                            encoding = Stopwatch.GetElapsedTime(start);
+                        });
+                }
+                catch (AggregateException error) when (error.InnerExceptions.Count == 1)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
+                }
+            }
             ct.ThrowIfCancellationRequested();
             using var meter = Measure(StorePhase.PublishManifest);
-            var digest = WriteManifest(Path.Combine(stage, "manifest.bin"), revision);
+            if (meter != null) meter.PriorWork = encoding;
+            digest ??= WriteManifest(manifest, revision);
             ct.ThrowIfCancellationRequested();
             Directory.Move(stage, path);
             return digest;

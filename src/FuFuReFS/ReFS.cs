@@ -559,9 +559,20 @@ public static partial class ReFS
         ct.ThrowIfCancellationRequested();
         FileAttributes sourceFlags = default;
         using var input = restore == null ? Native.OpenRead(longSrc) : Native.OpenStoreFile(longSrc, false, out sourceFlags);
+        bool buffered = false;
         if (restore != null)
         {
-            if (Native.GetFileSize(input) != hintSize) throw new InvalidDataException("Invalid source length: " + longSrc);
+            // An exclusive regular-file read of length + 1 checks EOF before creating any target.
+            // A short read takes the original length-checked loop, including for non-local filesystems.
+            if (hintSize >= 0 && hintSize < Math.Min(InitialWorkerBufferBytes, options.CopyBufferBytes) &&
+                (cluster == 0 || hintSize < Math.Max((long)cluster, options.SmallFileBytes)))
+            {
+                EnsureBuffer(ref buffer, hintSize + 1, options.CopyBufferBytes);
+                int read = Native.ReadSequential(input, buffer!, (int)hintSize + 1);
+                buffered = read == hintSize;
+                if (!buffered) Native.SeekBegin(input, 0);
+            }
+            if (!buffered && Native.GetFileSize(input) != hintSize) throw new InvalidDataException("Invalid source length: " + longSrc);
             if (track != null) track.SourceReadOnly = sourceFlags.HasFlag(FileAttributes.ReadOnly);
         }
         SafeFileHandle output;
@@ -572,6 +583,12 @@ public static partial class ReFS
             using (output)
             {
                 if (track != null) track.DestinationId = Native.TryFileIdentity(output);
+                if (buffered)
+                {
+                    Native.WriteSequential(output, buffer!, (int)hintSize);
+                    Native.SetLastWriteTime(output, fileTimeUtc, restore);
+                    return new(1, 0, 0, 0, hintSize, 0);
+                }
                 return CopyContentsWindows(input, output, hintSize, fileTimeUtc, isSparse, cluster, options, ref buffer,
                     verifyExactSize, meter, ct, restore: restore);
             }
@@ -596,9 +613,11 @@ public static partial class ReFS
         if (captured != null && size != captured.Length)
             throw new IOException("Source length changed during checkpoint: " + captured.RelativePath);
 
+        // Staging restores the timestamp together with the read-only flag after verifying the copy.
+        bool restoreTime = captured == null && options.PreserveTimestamps;
         if (size == 0)
         {
-            if (options.PreserveTimestamps)
+            if (restoreTime)
                 using (meter?.Time(Phase.Timestamps)) Native.SetLastWriteTime(output, fileTimeUtc, restore);
             return new(1, 0, 0, 0, 0, 0);
         }
@@ -685,7 +704,7 @@ public static partial class ReFS
             CopyRemainingWindows(input, output, 0, size, buffer!, ct);
         }
 
-        if (options.PreserveTimestamps)
+        if (restoreTime)
             using (meter?.Time(Phase.Timestamps)) Native.SetLastWriteTime(output, fileTimeUtc, restore);
         return new(1, 0, 0, cloned, size - cloned, limit);
     }

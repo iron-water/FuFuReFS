@@ -107,13 +107,39 @@ internal static unsafe class Native
 
     internal static SafeFileHandle OpenStoreFile(string longPath, bool create, out FileAttributes attributes)
     {
+        var native = TryStorePath(longPath, create, directory: false, out attributes);
+        if (native != null) return native;
+        ReFS.NoLinks(create ? Path.GetDirectoryName(longPath)! : longPath);
+        if (create) return CreateNewWrite(longPath);
+        var file = OpenRead(longPath);
+        try { attributes = File.GetAttributes(file); return file; }
+        catch { file.Dispose(); throw; }
+    }
+
+    internal static SafeFileHandle OpenStoreDirectory(string path)
+    {
+        var native = TryStorePath(LongPath(path), create: false, directory: true, out _);
+        if (native != null) return native;
+        ReFS.NoLinks(path);
+        return OpenDirectoryList(path);
+    }
+
+    internal static bool TryEnsureStoreDirectory(string path)
+    {
+        using var handle = TryStorePath(LongPath(path), create: true, directory: true, out _);
+        return handle != null;
+    }
+
+    private static SafeFileHandle? TryStorePath(string longPath, bool create, bool directory, out FileAttributes attributes)
+    {
         attributes = default;
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763) && longPath.Length is > 7 and < 32767 &&
             longPath.StartsWith(@"\\?\", StringComparison.Ordinal) && char.IsAsciiLetter(longPath[4]) &&
             longPath[5] == ':' && longPath[6] == '\\')
         {
             const uint caseInsensitive = 0x40, dontReparse = 0x1000;
-            const uint sequential = 4, synchronous = 0x20, nonDirectory = 0x40, open = 1, createNew = 2;
+            const uint directoryOnly = 1, sequential = 4, synchronous = 0x20, nonDirectory = 0x40;
+            const uint open = 1, createNew = 2, openIf = 3;
             string name = string.Concat(@"\??\", longPath.AsSpan(4));
             fixed (char* ptr = name)
             {
@@ -122,13 +148,15 @@ internal static unsafe class Native
                 var request = new ObjectAttributes { Size = (uint)sizeof(ObjectAttributes), Name = &text,
                     Attributes = caseInsensitive | dontReparse };
                 nint* ioStatus = stackalloc nint[2];
-                uint access = create ? FileWriteData | FileWriteAttributes : FileReadData | FileReadAttributes;
+                uint access = create ? (directory ? FileReadAttributes : FileWriteData | FileWriteAttributes)
+                    : FileReadData | FileReadAttributes; // FILE_LIST_DIRECTORY has the same value as FILE_READ_DATA.
+                uint share = directory ? FileShareAll : create ? 0 : FileShareRead;
+                uint disposition = !create ? open : directory ? openIf : createNew;
                 int status = NtCreateFile(out var handle, access | Synchronize, ref request, ioStatus, 0,
-                    FileAttributeNormal, create ? 0 : FileShareRead, create ? createNew : open,
-                    sequential | synchronous | nonDirectory, 0, 0);
+                    FileAttributeNormal, share, disposition, synchronous | (directory ? directoryOnly : sequential | nonDirectory), 0, 0);
                 if (status == 0)
                 {
-                    if (create) return handle;
+                    if (create && !directory) return handle;
                     try
                     {
                         attributes = File.GetAttributes(handle);
@@ -143,11 +171,7 @@ internal static unsafe class Native
                 if (error is not (1 or 50 or 87 or 120)) throw IoError(error, longPath);
             }
         }
-        ReFS.NoLinks(create ? Path.GetDirectoryName(longPath)! : longPath);
-        if (create) return CreateNewWrite(longPath);
-        var file = OpenRead(longPath);
-        try { attributes = File.GetAttributes(file); return file; }
-        catch { file.Dispose(); throw; }
+        return null;
     }
 
     internal static SafeFileHandle OpenRead(string longPath)

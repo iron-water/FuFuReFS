@@ -44,9 +44,23 @@ public static partial class ReFS
             using var input = Native.OpenStoreFile(Native.LongPath(source));
             if (entry.FileId is Guid id && Native.TryFileIdentity(input) != id)
                 throw new IOException("Source replaced during checkpoint: " + entry.RelativePath);
-            var timestamp = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc);
-            return CopyContentsWindows(input, output, entry.Length, timestamp.ToFileTimeUtc(),
+            // The owner of output applies the final timestamp and read-only flag together.
+            return CopyContentsWindows(input, output, entry.Length, 0,
                 attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, true, null, ct, entry);
+        }
+
+        internal void ReadAhead(string file, long length, CancellationToken ct)
+        {
+            using var handle = Native.OpenStoreFile(Native.LongPath(file));
+            int chunk = Math.Min(1024 * 1024, options.CopyBufferBytes);
+            EnsureBuffer(ref buffer, chunk, chunk);
+            while (length > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                int read = Native.ReadSequential(handle, buffer!, (int)Math.Min(length, chunk));
+                if (read == 0) throw new EndOfStreamException("Incomplete cloned file: " + file);
+                length -= read;
+            }
         }
 
         public void Dispose()
@@ -54,6 +68,35 @@ public static partial class ReFS
             if (buffer != null) System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
             buffer = null;
         }
+    }
+
+    // Known-length Windows handles are synchronous and deny writers. Hash the common small
+    // payload without allocating a FileStream, incremental provider or a second EOF request.
+    internal static string HashSmallPayload(SafeFileHandle file, int length, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(length + 1);
+        try
+        {
+            int read = Native.ReadSequential(file, buffer, length + 1);
+            if (read != length)
+            {
+                if (read > length || Native.GetFileSize(file) != length)
+                    throw new IOException("File length changed during capture.");
+                while (read < length)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int n = RandomAccess.Read(file, buffer.AsSpan(read, length - read), read);
+                    if (n == 0) throw new EndOfStreamException();
+                    read += n;
+                }
+            }
+            ct.ThrowIfCancellationRequested();
+            Span<byte> hash = stackalloc byte[32];
+            System.Security.Cryptography.SHA256.HashData(buffer.AsSpan(0, length), hash);
+            return Convert.ToHexString(hash);
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     internal static void RestoreLink(string root, TreeEntry entry)

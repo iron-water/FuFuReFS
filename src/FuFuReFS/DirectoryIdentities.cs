@@ -15,10 +15,11 @@ internal static class DirectoryIdentities
         internal bool Link => (Attributes & FileAttributes.ReparsePoint) != 0;
     }
 
-    internal static void Visit(string path, Action<Entry> visit, CancellationToken ct)
+    internal static void Visit(string path, Action<Entry> visit, CancellationToken ct, bool rejectLinks = false)
     {
         ct.ThrowIfCancellationRequested();
-        if (OperatingSystem.IsWindows() && VisitWindows(path, visit, ct)) return;
+        if (OperatingSystem.IsWindows() && VisitWindows(path, visit, ct, rejectLinks: rejectLinks)) return;
+        if (rejectLinks) ReFS.NoLinks(path);
         foreach (var item in new DirectoryInfo(path).EnumerateFileSystemInfos("*", ReFS.AllEntries))
         {
             ct.ThrowIfCancellationRequested();
@@ -29,10 +30,11 @@ internal static class DirectoryIdentities
         }
     }
 
-    internal static bool VisitWindows(string path, Action<Entry> visit, CancellationToken ct, long maxEntries = long.MaxValue)
+    internal static bool VisitWindows(string path, Action<Entry> visit, CancellationToken ct, long maxEntries = long.MaxValue,
+        bool rejectLinks = false)
     {
         const int fileIdExtdDirectoryInfo = 19, header = 88, capacity = 64 * 1024;
-        using var handle = Native.OpenDirectoryList(path);
+        using var handle = rejectLinks ? Native.OpenStoreDirectory(path) : Native.OpenDirectoryList(path);
         var buffer = ArrayPool<byte>.Shared.Rent(capacity);
         try
         {

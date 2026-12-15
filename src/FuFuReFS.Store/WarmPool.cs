@@ -91,7 +91,7 @@ public readonly record struct WarmPoolReport(int Built, int Evicted, int Ready, 
     /// <summary>True when at least one new entry was built by this request.</summary>
     public bool Warmed => Built > 0;
 
-    /// <summary>True when at least one idle entry was rolled forward to the current head by this request.</summary>
+    /// <summary>True when at least one idle or newly built entry caught up with the head during this request.</summary>
     public bool RolledForward => Advanced > 0;
 }
 
@@ -242,7 +242,8 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
     /// <summary>
     /// Builds up to <paramref name="count"/> idle entries. Returns a skipped report when warming is disabled, capacity is
     /// zero, or the bounded build queue is full. Idle entries from an older head are rolled forward first when
-    /// <see cref="WarmPoolOptions.AdvanceRatio"/> allows it, and are rebuilt from the current head otherwise. Cancellation
+    /// <see cref="WarmPoolOptions.AdvanceRatio"/> allows it. A publish during a build uses the same bounded roll forward
+    /// in the existing build slot. A new entry that catches up counts as both built and advanced. Cancellation
     /// deletes entries touched by the cancelled request and rethrows.
     /// </summary>
     public async ValueTask<WarmPoolReport> WarmAsync(int count = 1, CancellationToken cancellationToken = default)
@@ -427,52 +428,88 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
         while (builtNow < count)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var reserved = head;
             lock (gate)
             {
-                // A clone of an older head will be discarded and cannot fill a vacancy for this head.
-                int pending = building.GetValueOrDefault(head);
-                if (ready.Count + advancing + pending >= options.Capacity) break;
-                building[head] = pending + 1;
+                if (!ReserveBuild(reserved)) break;
             }
 
             var path = Path.Combine(poolRoot, "entry-" + Guid.NewGuid().ToString("N"));
             WarmEntry? prepared = null;
-            bool keep = false;
+            bool keep = false, materialized = false;
             try
             {
                 var index = store.PrepareFork(head, path, cancellationToken, out var tracking);
+                materialized = true;
                 cancellationToken.ThrowIfCancellationRequested();
-                if (store.Head(branch) == head) prepared = new WarmEntry(path, head, index, tracking);
-                else if (DeleteOwned(path)) evictedNow++;
-            }
-            catch
-            {
-                DeleteOwned(path);
-                throw;
+                var entry = new WarmEntry(path, head, index, tracking);
+                var latest = store.Head(branch);
+                if (latest != head)
+                {
+                    // The copy is already materialized. Keep this build slot, but leave a newer builder or
+                    // an explicit return in possession of its vacancy if it got there first.
+                    lock (gate)
+                    {
+                        if (!ReserveBuild(latest)) break;
+                        ReleaseReservation(reserved);
+                        reserved = latest;
+                    }
+                    var result = RollForward(entry, cancellationToken);
+                    if (result.Outcome != RollOutcome.Rolled)
+                    {
+                        if (result.Outcome != RollOutcome.Discarded) Interlocked.Increment(ref advanceFailed);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        break;
+                    }
+                    entry = result.Entry;
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                prepared = entry;
             }
             finally
             {
                 lock (gate)
                 {
-                    if (--building[head] == 0) building.Remove(head);
+                    ReleaseReservation(reserved);
                     // A returned lease can have filled the slot during the clone.
                     if (prepared is { } entry && disposed == 0 && ready.Count + advancing < options.Capacity)
                     {
                         ready.Enqueue(entry);
+                        if (entry.Baseline != head)
+                        {
+                            head = entry.Baseline;
+                            advancedNow++;
+                            Interlocked.Increment(ref advanced);
+                        }
                         keep = true;
                     }
                 }
+                if (!keep && DeleteOwned(path) && materialized)
+                {
+                    evictedNow++;
+                    Interlocked.Increment(ref evicted);
+                }
             }
-            if (!keep)
-            {
-                if (prepared != null) DeleteOwned(path);
-                break;
-            }
+            if (!keep) break;
             builtNow++;
             Interlocked.Increment(ref built);
         }
 
         return new WarmPoolReport(builtNow, evictedNow, ReadyCount, Skipped: false, Reason: null) { Advanced = advancedNow };
+    }
+
+    // Both methods run under gate. A reservation belongs to a specific generation while a clone is in flight.
+    private bool ReserveBuild(GenerationId head)
+    {
+        int pending = building.GetValueOrDefault(head);
+        if (ready.Count + advancing + pending >= options.Capacity) return false;
+        building[head] = pending + 1;
+        return true;
+    }
+
+    private void ReleaseReservation(GenerationId head)
+    {
+        if (--building[head] == 0) building.Remove(head);
     }
 
     private WarmLease? Adopt(WarmEntry entry, string destination, CancellationToken cancellationToken)
@@ -634,14 +671,12 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     // A concurrent publish and GC may have retired the earlier observation before Enter succeeded.
                     head = store.Head(branch);
                     if (head == entry.Baseline) return new(RollOutcome.Rolled, entry);
-                    var proof = entry.Tracking is { Reused: true } recycled ? recycled : null;
-                    proof?.Complete(new(entry.Path, true, entry.Baseline, entry.Baseline, SnapshotStore.Identity(entry.Path)), cancellationToken, out _);
                     var next = store.ReadRevision(head);
                     var index = entry.Index;
                     var before = new DirectoryIndex();
                     var after = new DirectoryIndex();
                     // Fold successive storage deltas into one edit per path. A compacted or divergent tip needs a full diff.
-                    // Only changed paths need live verification. Strip identities from the origin tree on those paths.
+                    // Apply checks changed paths against their contents. Origin IDs identify a different directory.
                     void Compare(Item? old, Item? current)
                     {
                         if (old?.Same(current) == true) return;
@@ -674,12 +709,14 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     int changed = before.Items.Keys.Union(after.Items.Keys, ReFS.PathComparer).Count();
                     int total = Math.Max(1, index.Items.Count - before.Items.Count + after.Items.Count);
                     if (changed > total * options.AdvanceRatio) return new(RollOutcome.Discarded, entry);
+                    var proof = entry.Tracking;
+                    proof?.VerifyForAdvance(new(entry.Path, true, entry.Baseline, entry.Baseline,
+                        SnapshotStore.Identity(entry.Path)), cancellationToken);
                     cancellationToken.ThrowIfCancellationRequested();
                     store.Apply(entry.Path, before, after, cancellationToken, privateCopy: true);
                     foreach (var path in before.Items.Keys) index.Set(path, null);
                     foreach (var item in after.Items.Values) index.Set(item.Path, item);
-                    // A fresh creation proof cannot cover multiple copy runs. Returned leases have a
-                    // verified identity vector and can carry it across a small, checked update.
+                    // Advance checks the retained IDs against the journal and hashes every replacement.
                     entry = entry with { Baseline = head, Tracking = proof?.Advance(entry.Path, next, after, cancellationToken) };
                 }
             }
@@ -687,7 +724,7 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
             {
                 return new(RollOutcome.Cancelled, entry);
             }
-            catch (Exception ex) when (IsAdvanceFailure(ex))
+            catch (Exception ex) when (IsAdvanceFailure(ex) || ReFS.JournalUnavailable(ex))
             {
                 // Missing, corrupt or rewritten trees are not worth repairing: the entry is dropped and rebuilt.
                 return new(RollOutcome.Failed, entry);
