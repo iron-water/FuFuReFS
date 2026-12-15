@@ -2,7 +2,7 @@
 
 完整工作区的配对样本和测量条件见 [LayerPair](../LayerPair/README.md)。
 
-`benchmarks/FollowUp` 是独立的 .NET 8 控制台探针，只通过 `ProjectReference` 引用 `FuFuReFS.Store`
+`benchmarks/FollowUp` 是独立的 .NET 11 控制台探针，只通过 `ProjectReference` 引用 `FuFuReFS.Store`
 （连带 `FuFuReFS`），没有其它依赖，也没有加入 `FuFuReFS.sln`。它复查四类后续问题：
 
 1. **checkpoints**：分别执行 `mkdir`、改写一个文件、改名含 100 个文件的目录，记录 `Checkpoint` 耗时、
@@ -15,7 +15,7 @@
 
 ## 前置条件
 
-- .NET 8 SDK。
+- .NET 11 SDK。
 - 一个已存在、专用的父目录；建议放在 ReFS / Dev Drive 上（才有块克隆和 USN 增量）。NTFS 也能跑，
   但 `Incremental` 通常为 false，会走全扫描回退。
 - 父目录不能是驱动器根，也不能是含 `.git` 目录或 `FuFuReFS.sln` 的仓库根；这两类会被直接拒绝。
@@ -291,7 +291,7 @@ dotnet run --project benchmarks\FollowUp\FollowUp.csproj -c Release --no-build -
 
 | 文件 | 内容 |
 | --- | --- |
-| `FollowUp.csproj` | net8.0 控制台，`ProjectReference` 支持 `FuFuReFSSourceRoot` 覆写与 `STREAM_MERGE` 开关 |
+| `FollowUp.csproj` | net11.0 控制台，`ProjectReference` 支持 `FuFuReFSSourceRoot` 覆写与 `STREAM_MERGE` 开关 |
 | `Program.cs` | 命令分发、用法和退出码 |
 | `Support.cs` | CSV 报告、选项解析、隔离目录、种子数据、SHA-256 校验、构建/卷信息 |
 | `CheckpointScenarios.cs` | `checkpoints` 命令 |

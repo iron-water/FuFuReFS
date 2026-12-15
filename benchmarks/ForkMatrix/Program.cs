@@ -45,6 +45,6 @@ static void Usage()
     Console.WriteLine();
     Console.WriteLine("Safety: --files*--bytes must not exceed 1073741824 logical bytes per tree. Each");
     Console.WriteLine("trial uses its own store and workspace; validation runs outside timed sections.");
-    Console.WriteLine("Requires .NET 8 and a parent directory on a block-cloning ReFS volume that is not a");
+    Console.WriteLine("Requires .NET 11 and a parent directory on a block-cloning ReFS volume that is not a");
     Console.WriteLine("drive root or repository root. Escaped exceptions and --keep retain the tree path.");
 }

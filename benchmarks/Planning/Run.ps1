@@ -12,7 +12,8 @@ if (!$NoBuild) {
     & dotnet build $project -c Release -warnaserror
     if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 }
-$client = Join-Path $PSScriptRoot 'bin/Release/net8.0/Planning.dll'
+$tfm = ([xml][IO.File]::ReadAllText($project)).Project.PropertyGroup.TargetFramework
+$client = Join-Path $PSScriptRoot "bin/Release/$tfm/Planning.dll"
 if (!(Test-Path -LiteralPath $client)) { throw "Client not found: $client" }
 & dotnet $client $Experiment @Arguments
 exit $LASTEXITCODE

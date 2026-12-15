@@ -4,7 +4,7 @@
 
 ## 复现
 
-在仓库根目录用 PowerShell 7 运行，需要本地 .NET 8 运行时、支持 net8.0 的 SDK、R 盘 ReFS。程序只新建 `R:\readsidecar06-<guid>`，在 `finally` 中删除；不修改仓库外文件，不接入生产 `SnapshotStore`。重新运行时请换输出目录以保留原始表。
+在仓库根目录用 PowerShell 7 运行，需要本地 .NET 11 SDK 和 R 盘 ReFS。程序只新建 `R:\readsidecar06-<guid>`，在 `finally` 中删除；不修改仓库外文件，不接入生产 `SnapshotStore`。重新运行时请换输出目录以保留原始表。
 
 ```powershell
 dotnet build benchmarks/ReadSidecar -c Release --artifacts-path artifacts/next06/readsidecar -p:NuGetAudit=false

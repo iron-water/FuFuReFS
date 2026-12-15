@@ -1,6 +1,6 @@
 # Store v2 目录页对照
 
-在仓库根目录用 PowerShell 7 运行。需要本地 .NET 8 运行时、支持 net8.0 的 SDK、R 盘 ReFS 和本地基线提交。命令从 Git 对象库解出本轮使用的源码，避免并行修改影响结果。省略 `StoreSource` 可直接引用工作区项目。重新运行时请给结果文件换名以保留原始数据。
+在仓库根目录用 PowerShell 7 运行。需要本地 .NET 11 SDK、R 盘 ReFS 和本地基线提交。命令从 Git 对象库解出本轮使用的源码，避免并行修改影响结果。省略 `StoreSource` 可直接引用工作区项目。重新运行时请给结果文件换名以保留原始数据。
 
 ```powershell
 $out = "$PWD\artifacts\pages05"

@@ -22,26 +22,25 @@ $summary | Where-Object { $_.Stage -in 'startAll','exportAll' } | Format-Table
 ```powershell
 # 创建本次输出目录，不覆盖归档结果
 dotnet build benchmarks/Scale -c Release -warnaserror
-$client = (Resolve-Path 'benchmarks/Scale/bin/Release/net8.0/Scale.dll').Path
+$client = (Resolve-Path 'benchmarks/Scale/bin/Release/net11.0/Scale.dll').Path
 $out = New-Item -ItemType Directory -Path ('artifacts/run-' + [guid]::NewGuid().ToString('N'))
-$runtime = '10.0.16'
 # 调用格式为 模式、父目录、文件数列表、轮次、每文件字节数、每目录文件数、并行度
-dotnet --fx-version $runtime $client refs      R:\ 10000,100000,300000 3 1024 100 8 > "$out/trees.csv"
-dotnet --fx-version $runtime $client refs      R:\ 10000  3 1024 10000 8 > "$out/wide.csv"
-dotnet --fx-version $runtime $client refs      R:\ 100000 3 8192 100 8 > "$out/block.csv"
-dotnet --fx-version $runtime $client burst     R:\ 300000 100 1024 100 8 > "$out/burst.csv"
-dotnet --fx-version $runtime $client clone     R:\ 10000,100000,300000 20 1024 100 8 > "$out/endurance.csv"
-dotnet --fx-version $runtime $client namespace R:\ 10000 3 1024 10000 8 > "$out/namespace.csv"
-dotnet --fx-version $runtime $client sweep     R:\ 10000 2 1024 100 8 > "$out/sweep1024.csv"
-dotnet --fx-version $runtime $client sweep     R:\ 10000 2 8192 100 8 > "$out/sweep8192.csv"
-dotnet --fx-version $runtime $client fanout    R:\ 10000 2 1024 100 8 > "$out/fanout.csv"
-dotnet --fx-version $runtime $client store     R:\ 10000 3 8192 100 8 > "$out/store.csv"
-dotnet --fx-version $runtime $client store     R:\ 100000 3 1024 100 8 > "$out/store100k.csv"
-dotnet --fx-version $runtime $client dedup     R:\ 10000 1 8192 100 8 > "$out/dedup.csv"
+dotnet $client refs      R:\ 10000,100000,300000 3 1024 100 8 > "$out/trees.csv"
+dotnet $client refs      R:\ 10000  3 1024 10000 8 > "$out/wide.csv"
+dotnet $client refs      R:\ 100000 3 8192 100 8 > "$out/block.csv"
+dotnet $client burst     R:\ 300000 100 1024 100 8 > "$out/burst.csv"
+dotnet $client clone     R:\ 10000,100000,300000 20 1024 100 8 > "$out/endurance.csv"
+dotnet $client namespace R:\ 10000 3 1024 10000 8 > "$out/namespace.csv"
+dotnet $client sweep     R:\ 10000 2 1024 100 8 > "$out/sweep1024.csv"
+dotnet $client sweep     R:\ 10000 2 8192 100 8 > "$out/sweep8192.csv"
+dotnet $client fanout    R:\ 10000 2 1024 100 8 > "$out/fanout.csv"
+dotnet $client store     R:\ 10000 3 8192 100 8 > "$out/store.csv"
+dotnet $client store     R:\ 100000 3 1024 100 8 > "$out/store100k.csv"
+dotnet $client dedup     R:\ 10000 1 8192 100 8 > "$out/dedup.csv"
 & ./benchmarks/Scale/Summarize.ps1 -Directory $out
 ```
 
-项目目标为 .NET 8。本机 Windows 和 WSL 基准分别显式使用 .NET 10.0.16 和 10.0.15。其他机器可省略 `--fx-version` 使用已安装的目标运行时。若命令失败，应先检查错误输出并排除未完成的 CSV。每次使用新的路径，不清空系统缓存。只有 `namespace` 中显式启用文件名的那组尝试打开只读卷句柄。可用 `dotnet run -c Release --project benchmarks/WorkspaceComparison -- --check-refs R:\` 观察测试文件自身的两种 USN 记录。
+当前项目使用 .NET 11 SDK 构建。Windows 和 WSL 分别需要本机的 .NET 11 运行时。归档基准的项目目标为 .NET 8，Windows 和 WSL 实测分别指定了 .NET 10.0.16 和 10.0.15；不要给当前客户端指定旧版运行时。若命令失败，应先检查错误输出并排除未完成的 CSV。每次使用新的路径，不清空系统缓存。只有 `namespace` 中显式启用文件名的那组尝试打开只读卷句柄。可用 `dotnet run -c Release --project benchmarks/WorkspaceComparison -- --check-refs R:\` 观察测试文件自身的两种 USN 记录。
 
 `refs` 至少需要一万文件。参数轮次控制克隆和全树元数据扫描次数。最后一次克隆保留给同步，首次索引包括逐字节确认整份镜像。先测 5 次空同步、5 次单文件、3 次百文件，再测一次万文件，写入只修改每个目标的首字节，均匀分散在树内。最后按已知内容逐字节核对整树。`burst` 固定同一组 100 条路径，每轮写后同步并检查改动，结束再全读。`clone` 每轮核对报告、前 100 个文件和最后文件的时间戳。`sweep` 以 `workersN` 阶段名表示实际并行度，`workers` 列为全局起始参数。`fanout` 并行创建 8 个完整目录，计时后读取每份的前 100 个文件。`dedup` 只运行一轮，先保留两个内容有 90% 重叠的清单，再将一份内容物化到一万个名字，核对引用、GC、完整哈希和输出字节。
 
@@ -69,12 +68,12 @@ mkdir -p "$build/bundle/linux-x86_64"
 cp "$build/release/layerfs-daemon" "$build/bundle/linux-x86_64/layerfs-daemon"
 cli="$build/release/layerfs"
 export PATH="$build/release:$PATH"
-client=/mnt/c/Projects/FuFuReFS/benchmarks/Scale/bin/Release/net8.0/Scale.dll
+client=/mnt/c/Projects/FuFuReFS/benchmarks/Scale/bin/Release/net11.0/Scale.dll
 out=$(mktemp -d "$HOME/ff-results-XXXXXXXX")
 "$cli" --version
-dotnet --fx-version 10.0.15 "$client" layer "$HOME" 10000,100000,300000 3 1024 100 8 "$cli" > "$out/layer.csv"
-dotnet --fx-version 10.0.15 "$client" layer "$HOME" 100000 3 8192 100 8 "$cli" > "$out/block.csv"
-dotnet --fx-version 10.0.15 "$client" layer-check "$HOME" 10000 5 1024 100 8 "$cli" > "$out/features.csv"
+dotnet "$client" layer "$HOME" 10000,100000,300000 3 1024 100 8 "$cli" > "$out/layer.csv"
+dotnet "$client" layer "$HOME" 100000 3 8192 100 8 "$cli" > "$out/block.csv"
+dotnet "$client" layer-check "$HOME" 10000 5 1024 100 8 "$cli" > "$out/features.csv"
 ```
 
 `layer` 使用独立 `LAYERFS_ROOT`，创建 SQLite Store，按规模初始化一次项目，按轮次分叉并挂载新分支。挂载树内读写，查询改动，分别提交一次单文件和百文件变更，卸载后从未修改的 main 导出子树和完整目录。首轮全读及普通目录导出只做一次。`layer-check` 另用一个文本文件测试非挂载访问、分支隔离、比较、部分统计和项目审计，并验证八个并发挂载各自独立写入。正常退出等待私有 daemon 空闲，移除自己的 Store 和临时根。异常退出保留目录，请先检查该次运行 stderr 所列路径的挂载和进程状态，避免递归清理仍挂载的路径。

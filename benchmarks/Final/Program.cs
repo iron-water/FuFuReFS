@@ -273,8 +273,9 @@ void WindowsReader(string directory)
     }
     string WinPath(string p) => Run("/usr/bin/wslpath", ["-w", p]).Trim();
     string dll = WinPath(typeof(Program).Assembly.Location);
-    string runtime = Environment.GetEnvironmentVariable("FF_WIN_RUNTIME") ?? "10.0.16";
-    var output = Run("/mnt/c/Program Files/dotnet/dotnet.exe", ["--fx-version", runtime, dll, "consumer", WinPath(directory),
+    string? runtime = Environment.GetEnvironmentVariable("FF_WIN_RUNTIME");
+    string[] runtimeArgs = string.IsNullOrEmpty(runtime) ? [] : ["--fx-version", runtime];
+    var output = Run("/mnt/c/Program Files/dotnet/dotnet.exe", [.. runtimeArgs, dll, "consumer", WinPath(directory),
         count.ToString(), bytes.ToString(), round.ToString(), width.ToString(), route, hash, token]);
     Console.Write(output.Replace("\r\n", "\n"));
 }

@@ -1,6 +1,6 @@
 # 小文件 Pack 独立实验
 
-在仓库根目录执行，最后一个参数须为新的输出目录。仅使用本地 .NET 8 和 R 盘 ReFS，临时树在 finally 中删除。
+在仓库根目录执行，最后一个参数须为新的输出目录。仅使用本地 .NET 11 SDK 和 R 盘 ReFS，临时树在 finally 中删除。
 
 ```powershell
 dotnet build benchmarks/SmallFilePack -c Release --artifacts-path artifacts/pack05/build -p:NuGetAudit=false

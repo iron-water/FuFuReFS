@@ -1,6 +1,6 @@
 # 大文件读取与 SHA-256 独立对照
 
-[规划](../../docs/design/performance-next.md) D 项的独立对照：同一份 100 MiB 内容做纯读、内存哈希、读加哈希、只克隆、克隆后回读，比较 128 KiB、512 KiB、1 MiB 缓冲和一个有界单槽预读，并记录整文件 SHA-256 与取消行为。项目不引用 Store 或 FuFuReFS 程序集，只用 .NET 8 BCL，不修改任何生产代码；克隆常量与取消检查位置照 [Native.cs](../../src/FuFuReFS/Native.cs)、[TreeManifest.cs](../../src/FuFuReFS/TreeManifest.cs) 的现有路径复刻。这些数字是原型对照，不能直接当作生产成绩，也不能与 LayerPair 整轮时间相加。
+[规划](../../docs/design/performance-next.md) D 项的独立对照：同一份 100 MiB 内容做纯读、内存哈希、读加哈希、只克隆、克隆后回读，比较 128 KiB、512 KiB、1 MiB 缓冲和一个有界单槽预读，并记录整文件 SHA-256 与取消行为。项目不引用 Store 或 FuFuReFS 程序集，只用 .NET 11 BCL，不修改任何生产代码；克隆常量与取消检查位置照 [Native.cs](../../src/FuFuReFS/Native.cs)、[TreeManifest.cs](../../src/FuFuReFS/TreeManifest.cs) 的现有路径复刻。这些数字是原型对照，不能直接当作生产成绩，也不能与 LayerPair 整轮时间相加。
 
 ## 用法
 

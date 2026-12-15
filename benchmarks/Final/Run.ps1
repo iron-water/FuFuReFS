@@ -7,10 +7,14 @@ param(
     [int] $Bytes = 1024, [int] $Rounds = 3, [int] $Width = 100,
     [string] $Root = 'R:\', [string] $Distro = 'Ubuntu-26.04',
     [string] $LinuxParent, [string] $Cli, [string] $Routes = 'fuse,ext4,unc,drive',
-    [int] $First = 1, [string] $WindowsRuntime = '10.0.16', [string] $LinuxRuntime = '10.0.15',
+    [int] $First = 1, [string] $WindowsRuntime, [string] $LinuxRuntime,
     [switch] $Reuse, [int] $Threshold = 0
 )
 $ErrorActionPreference = 'Stop'
+# Use the client's runtimeconfig on each host unless the caller pins a runtime.
+$runtime = if ($Engine -eq 'refs') { $WindowsRuntime } else { $LinuxRuntime }
+$runtimeArgs = @()
+if ($runtime) { $runtimeArgs = @('--fx-version', $runtime) }
 $Client = (Resolve-Path -LiteralPath $Client).Path
 $Root = (Resolve-Path -LiteralPath $Root).Path
 if ($Engine -eq 'layer') {
@@ -34,7 +38,7 @@ if ($Engine -eq 'refs') {
     try {
         $env:FF_REUSE = [int]$Reuse.IsPresent
         $env:FF_THRESHOLD = $Threshold
-        & dotnet --fx-version $WindowsRuntime $Client refs $Root $Files $Bytes $Rounds $Width > "$key.partial" 2> "$key.log"
+        & dotnet @runtimeArgs $Client refs $Root $Files $Bytes $Rounds $Width > "$key.partial" 2> "$key.log"
     } finally { $env:FF_REUSE = $oldReuse; $env:FF_THRESHOLD = $oldThreshold }
 } else {
     function Get-WSLBenchmarkPath([string]$WindowsPath) {
@@ -47,7 +51,7 @@ if ($Engine -eq 'refs') {
     $bin = $Cli.Substring(0,$Cli.LastIndexOf('/'))
     $dotnet = wsl.exe -d $Distro -- bash -lc 'command -v dotnet'
     if ($LASTEXITCODE -ne 0 -or !$dotnet) {throw 'WSL dotnet not found'}
-    & wsl.exe -d $Distro -- env "PATH=${bin}:/usr/local/bin:/usr/bin:/bin" "FF_WIN_RUNTIME=$WindowsRuntime" "FF_FIRST_ROUND=$First" "FF_REUSE=$([int]$Reuse.IsPresent)" $dotnet --fx-version $LinuxRuntime $linuxClient layer $LinuxParent $Files $Bytes $Rounds $Width $Cli $Routes $drive > "$key.partial" 2> "$key.log"
+    & wsl.exe -d $Distro -- env "PATH=${bin}:/usr/local/bin:/usr/bin:/bin" "FF_WIN_RUNTIME=$WindowsRuntime" "FF_FIRST_ROUND=$First" "FF_REUSE=$([int]$Reuse.IsPresent)" $dotnet @runtimeArgs $linuxClient layer $LinuxParent $Files $Bytes $Rounds $Width $Cli $Routes $drive > "$key.partial" 2> "$key.log"
 }
 if ($LASTEXITCODE -ne 0) {throw "Run failed ($LASTEXITCODE). See $key.log and the partial file."}
 $rows = Import-Csv -LiteralPath "$key.partial"

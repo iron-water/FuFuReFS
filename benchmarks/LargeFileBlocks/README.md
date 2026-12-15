@@ -1,6 +1,6 @@
 # 第 9 步大文件对照
 
-从仓库根目录用 PowerShell 7 运行。按 [LayerPair](../LayerPair/README.md) 准备固定计划和上游源码。脚本构建当前工作区的 .NET 8 项目，需要 Python、OpenSSL、Git Bash 和 R 盘 ReFS。卷信息和 USN 仅查询。每次使用独立临时树，退出时清理。下方历史样本的真实 Store 数据使用当时留存的第 4 步 Release 构建。
+从仓库根目录用 PowerShell 7 运行。按 [LayerPair](../LayerPair/README.md) 准备固定计划和上游源码。脚本构建当前工作区的 .NET 11 项目，需要 Python、OpenSSL、Git Bash 和 R 盘 ReFS。卷信息和 USN 仅查询。每次使用独立临时树，退出时清理。下方历史样本的真实 Store 数据使用当时留存的第 4 步 Release 构建。
 
 ```powershell
 pwsh -NoProfile -File benchmarks/LargeFileBlocks/run.ps1 -Plan "$raw/exchange/plan.json" -Generator "$suite/shared/src/generators.py"

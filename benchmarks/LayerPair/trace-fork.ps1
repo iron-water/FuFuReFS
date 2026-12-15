@@ -42,7 +42,7 @@
   workspace（默认，需要 fixtures + plan.json）| init（需要 inputs 下的组目录）| shell（空命令对照）。
 
 .PARAMETER Dll
-  LayerPair.dll 路径。省略时在 artifacts 下寻找最新且支持 shell 命令的构建。
+  LayerPair.dll 路径。省略时从 Release 和 artifacts 中选择目标框架与当前项目相同、支持 shell 命令的最新构建。
 
 .PARAMETER ReFSRoot
   LayerPair 的 ReFS 父目录。省略时新建 R:\ff-trace-<时间>-<随机> 并在结束时清理。
@@ -173,7 +173,9 @@ function Assert-RefsPath([string]$Path) {
 
 function Find-LayerPairDll {
     $candidates = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
-    $direct = Join-Path $script:RepoRoot 'benchmarks\LayerPair\bin\Release\net8.0\LayerPair.dll'
+    $project = Join-Path $PSScriptRoot 'LayerPair.csproj'
+    $tfm = ([xml][IO.File]::ReadAllText($project)).Project.PropertyGroup.TargetFramework
+    $direct = Join-Path $PSScriptRoot "bin\Release\$tfm\LayerPair.dll"
     if (Test-Path -LiteralPath $direct -PathType Leaf) { $candidates.Add((Get-Item -LiteralPath $direct)) }
     $artifacts = Join-Path $script:RepoRoot 'artifacts'
     if (Test-Path -LiteralPath $artifacts -PathType Container) {
@@ -185,6 +187,9 @@ function Find-LayerPairDll {
     $usable = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
     foreach ($f in $candidates) {
         try {
+            $config = [IO.Path]::ChangeExtension($f.FullName, 'runtimeconfig.json')
+            $options = ([IO.File]::ReadAllText($config) | ConvertFrom-Json -ErrorAction Stop).runtimeOptions
+            if ($options.tfm -ne $tfm) { continue }
             $text = [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($f.FullName))
             if ($text.Contains('shell <cwd>')) { $usable.Add($f) }
         } catch { }

@@ -1,6 +1,6 @@
 # Fork 参数矩阵与候选独立验证
 
-`benchmarks/ForkMatrix` 是独立的 .NET 8 控制台小工具，只通过 `ProjectReference` 引用
+`benchmarks/ForkMatrix` 是独立的 .NET 11 控制台小工具，只通过 `ProjectReference` 引用
 `FuFuReFS.Store`（连带 `FuFuReFS`），没有第三方依赖，也不在 `FuFuReFS.sln` 内。它把
 `Store.Fork` 与 `Workspace.Checkpoint` 的并行度候选做成小规模矩阵，按计时选出候选，
 再用全新的来源目录和全新的 Store 独立验证该候选。
@@ -12,7 +12,7 @@
 
 ## 前置条件
 
-- .NET 8 SDK 与 .NET 8 运行时。
+- .NET 11 SDK 与 .NET 11 运行时。
 - 父目录必须已存在，位于支持块克隆的 ReFS 卷上；程序在开始前用 `ReFS.Probe` 检查，
   不满足时抛出 `NotSupportedException`，不会写入任何文件。
 - 父目录不能是驱动器根，也不能是含 `.git` 目录或 `FuFuReFS.sln` 的仓库根。
@@ -158,7 +158,7 @@ stderr 打印总结，例如 `forkmatrix: all 13 checks passed (selected concurr
 
 | 文件 | 内容 |
 | --- | --- |
-| `ForkMatrix.csproj` | net8.0 控制台，`ProjectReference` 引用 `FuFuReFS.Store`，警告视为错误 |
+| `ForkMatrix.csproj` | net11.0 控制台，`ProjectReference` 引用 `FuFuReFS.Store`，警告视为错误 |
 | `Program.cs` | 入口、用法与退出码 |
 | `Matrix.cs` | 预热、计时矩阵、评分选择、独立验证 |
 | `Support.cs` | 选项解析、隔离目录、确定性数据生成、校验、CSV 报告 |
