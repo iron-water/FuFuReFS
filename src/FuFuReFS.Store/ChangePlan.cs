@@ -1,0 +1,296 @@
+namespace FuFuReFS.Store;
+
+public sealed partial class SnapshotStore
+{
+    // One private name table, sharing immutable records with the verified baseline. Only final payloads
+    // are staged. A copy followed by an edit to either name cannot change the other's recipe.
+    private sealed class ChangePlan(SnapshotStore store, ReadState basis, GenerationId id, CancellationToken ct)
+    {
+        private readonly SnapshotItems items = new(basis.Items);
+        private readonly Dictionary<string, FileRecipe> recipes = new(ReFS.PathComparer);
+        private readonly HashSet<string> touched = new(ReFS.PathComparer);
+        private long files = basis.FileCount;
+        private Int128 bytes = basis.Bytes;
+
+        private Item? Check(string path)
+        {
+            ct.ThrowIfCancellationRequested();
+            var item = items.Get(path);
+            if (store.PolicyOf(path) != EntryPolicy.Track || item is { Policy: not EntryPolicy.Track } ||
+                item?.Entry.SnapshotOnly == true) throw new IOException("Not a tracked path: " + path);
+            if (item != null && (item.Path != path || item.Entry.Kind is not (EntryKind.Directory or EntryKind.File)))
+                throw new IOException("Use the exact stored name of a regular file or directory: " + path);
+            return item;
+        }
+
+        private string Name(string raw)
+        {
+            string path = ReFS.CheckedRelative(raw);
+            _ = StrictUtf8.GetByteCount(path); // JSON must round-trip the exact name, not a replacement character.
+            if (OperatingSystem.IsWindows())
+                foreach (var part in path.Split(Path.DirectorySeparatorChar))
+                    if (part.Length > 255 || SharedDependencies.IsDeviceName(part))
+                        throw new ArgumentException("Expected a valid Windows file name: " + part, nameof(raw));
+            string parent = Path.GetDirectoryName(path)!;
+            if (parent.Length != 0 && Check(parent)?.Entry.Kind != EntryKind.Directory)
+                throw new DirectoryNotFoundException(parent);
+            return path;
+        }
+
+        private void Set(string path, Item? item, FileRecipe? recipe = null)
+        {
+            if (items.Get(path) is { Entry.Kind: EntryKind.File } old)
+            {
+                files--;
+                bytes -= old.Entry.Length;
+            }
+            recipes.Remove(path);
+            touched.Add(path);
+            items.Set(path, item);
+            if (item?.Entry.Kind != EntryKind.File) return;
+            files++;
+            bytes += item.Entry.Length;
+            if (recipe != null) recipes.Add(path, recipe);
+        }
+
+        internal bool Prepare(List<ChangeSet.Operation> operations)
+        {
+            foreach (var op in operations)
+            {
+                ct.ThrowIfCancellationRequested();
+                string path = Name(op.Path);
+                var item = Check(path);
+                switch (op.Kind)
+                {
+                    case ChangeSet.Kind.CreateDirectory:
+                        if (item != null) throw new IOException("Destination exists: " + path);
+                        Set(path, new(new(path, EntryKind.Directory), null, FileAttributes.Directory, EntryPolicy.Track));
+                        break;
+                    case ChangeSet.Kind.Write:
+                    case ChangeSet.Kind.ReplaceRange:
+                    case ChangeSet.Kind.EditText:
+                        Write(op, path, item);
+                        break;
+                    default:
+                        ChangeNames(op, item ?? throw new FileNotFoundException(path));
+                        break;
+                }
+            }
+            if (files > store.Options.MaxFiles || bytes > store.Options.MaxLogicalBytes)
+                throw new NotSupportedException($"Change set exceeds configured limits ({files} files, {bytes} bytes).");
+            touched.RemoveWhere(path =>
+            {
+                var current = items.Get(path);
+                var previous = basis.Items.Get(path);
+                if (current == previous) return true;
+                // Returning an unmodified name to its origin also restores the original identity.
+                if (current == null || previous == null || current.Owner != previous.Owner ||
+                    current.SourcePath != previous.SourcePath || !current.Same(previous)) return false;
+                items.Set(path, previous);
+                return true;
+            });
+            return touched.Count != 0;
+        }
+
+        private void Write(ChangeSet.Operation op, string path, Item? old)
+        {
+            if (old?.Entry.Kind == EntryKind.Directory) throw new IOException("Cannot write a directory: " + path);
+            byte[] content = op.Bytes!;
+            FileRecipe recipe;
+            long length;
+            if (op.Kind == ChangeSet.Kind.Write)
+            {
+                length = content.LongLength;
+                string? digest = null;
+                if (old != null && old.Owner != id && old.Entry.Length == length)
+                {
+                    digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content));
+                    if (old.Entry.Sha256 == digest)
+                    {
+                        // Equal caller bytes alone cannot vouch for a reused payload on disk.
+                        using var meter = store.Measure(StorePhase.Save);
+                        store.VerifyOwner(old, meter, ct);
+                        return;
+                    }
+                }
+                recipe = FileRecipe.Create(content, digest);
+            }
+            else
+            {
+                if (old == null) throw new FileNotFoundException(path);
+                long size = old.Entry.Length;
+                var before = recipes.GetValueOrDefault(path) ?? FileRecipe.FromOwner(old);
+                if (op.Kind == ChangeSet.Kind.EditText)
+                {
+                    if (size > op.MaxBytes) throw new NotSupportedException("Text edit exceeds maxBytes: " + path);
+                    var match = store.FindUnique(before, (int)size, op.Target!, ct);
+                    op = op with { Offset = match.Offset, RemoveLength = match.Length };
+                }
+                if (op.Offset < 0 || op.Offset > size || op.RemoveLength < 0 || op.RemoveLength > size - op.Offset)
+                    throw new ArgumentOutOfRangeException(nameof(op), "Range outside file: " + path);
+                if (op.RemoveLength == 0 && content.Length == 0) return;
+                length = checked(size - op.RemoveLength + content.LongLength);
+                recipe = before.Splice(op.Offset, op.RemoveLength, content, ct);
+            }
+            var mode = old?.Entry.Mode ?? (OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            var entry = new TreeEntry(path, EntryKind.File, length, DateTime.UtcNow.Ticks, Mode: mode);
+            var attributes = old == null ? (OperatingSystem.IsWindows() ? FileAttributes.Archive : FileAttributes.Normal)
+                : old.Attributes & PortableFlags;
+            Set(path, new(entry, id, attributes, EntryPolicy.Track), recipe);
+        }
+
+        private void ChangeNames(ChangeSet.Operation op, Item root)
+        {
+            string prefix = root.Path + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            string? dest = op.Kind == ChangeSet.Kind.Delete ? null : Name(op.Target!);
+            if (dest != null && (Check(dest) != null || dest.StartsWith(prefix, comparison)))
+                throw new IOException("Destination exists or is inside the source: " + dest);
+
+            // Snapshot the subtree before touching the table. A directory cannot silently carry links
+            // or excluded/snapshot-only descendants into another policy domain.
+            var subtree = new List<Item> { root };
+            if (root.Entry.Kind == EntryKind.Directory)
+            {
+                foreach (var child in items.Values)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!child.Path.StartsWith(prefix, comparison)) continue;
+                    if (dest == null && !op.Recursive) throw new IOException("Directory not empty: " + root.Path);
+                    subtree.Add(Check(child.Path)!);
+                }
+            }
+            foreach (var item in subtree)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (dest != null)
+                {
+                    string path = dest + item.Path[root.Path.Length..];
+                    if (Check(path) != null) throw new IOException("Destination exists: " + path);
+                    var copy = item with { Entry = item.Entry with { RelativePath = path, FileId = null },
+                        OwnerPath = item.Owner == null || item.Owner == id || item.SourcePath == path ? null : item.SourcePath };
+                    Set(path, copy, recipes.GetValueOrDefault(item.Path));
+                }
+                if (op.Kind != ChangeSet.Kind.Copy) Set(item.Path, null);
+            }
+        }
+
+        // Resolve all aliases first. Only independent final payloads run in parallel. Workers never
+        // mutate the name table or run a user callback, and drain before Stage can publish or clean up.
+        private void SavePayloads(string stage)
+        {
+            using var meter = store.Measure(StorePhase.Save);
+            var owners = new Dictionary<FileRecipe, int>();
+            var verified = new HashSet<(GenerationId, string, string?, long)>();
+            var jobs = new List<(Item Item, FileRecipe? Recipe)>();
+            var parents = new HashSet<string>(ReFS.PathComparer);
+            foreach (var path in touched)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (items.Get(path) is not { } item) continue;
+                ValidateItem(item);
+                if (recipes.TryGetValue(path, out var recipe))
+                {
+                    if (!owners.TryAdd(recipe, jobs.Count)) continue;
+                    string parent = Path.GetDirectoryName(item.Path)!;
+                    if (parents.Add(parent)) ReFS.PrivateDirectory(Path.Combine(stage, "files", parent));
+                    jobs.Add((item, recipe));
+                }
+                else if (item.Owner is { } source && verified.Add((source, item.SourcePath, item.Entry.Sha256, item.Entry.Length)))
+                    jobs.Add((item, null));
+            }
+            var results = new Item[jobs.Count];
+            void Save(int i, FileMeter? worker)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (item, recipe) = jobs[i];
+                if (recipe == null) store.VerifyOwner(item, worker, ct);
+                else results[i] = store.WriteRecipe(stage, item, recipe, worker, ct);
+            }
+            int workers = store.Options.CloneOptions.MaxParallelism;
+            if (jobs.Count < 2 || workers == 1)
+            {
+                var worker = meter == null ? null : new FileMeter();
+                try { for (int i = 0; i < jobs.Count; i++) Save(i, worker); }
+                finally { meter?.AddWorker(worker!); }
+            }
+            else
+            {
+                try
+                {
+                    Parallel.For(0, jobs.Count, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = workers },
+                        () => meter == null ? null : new FileMeter(),
+                        (i, _, worker) => { Save(i, worker); return worker; }, worker => meter?.AddWorker(worker!));
+                }
+                catch (AggregateException error) when (error.InnerExceptions.Count == 1)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
+                }
+            }
+            foreach (var (path, recipe) in recipes)
+            {
+                ct.ThrowIfCancellationRequested();
+                var owner = results[owners[recipe]];
+                var item = items.Get(path)!;
+                items.Set(item.Path, item.Path == owner.Path ? owner : item with
+                {
+                    Entry = item.Entry with { Sha256 = owner.Entry.Sha256 }, OwnerPath = owner.Path
+                });
+            }
+        }
+
+        internal Revision Build(string stage, GenerationId parent)
+        {
+            SavePayloads(stage);
+            bool compact = basis.Depth >= store.Options.CompactEvery - 1;
+            IEnumerable<Item> updates = compact ? items.Values : touched.Select(items.Get).OfType<Item>();
+            return new(id, compact ? null : parent, compact ? 0 : basis.Depth + 1, null, null,
+                store.Options.PolicyVersion, updates.OrderBy(i => i.Path, StringComparer.Ordinal).ToArray(),
+                compact ? [] : touched.Where(p => items.Get(p) == null).Order(StringComparer.Ordinal).ToArray(),
+                [parent], DateTime.UtcNow);
+        }
+
+        // Keep only the immutable result, never the edit buffers, the plan or its predecessor. The
+        // private table was derived by validated operations; build the sorted tree only for a tree reader.
+        internal ReadView? Snapshot(Revision tip, byte[] digest)
+        {
+            int limit = store.Options.ReadIndexCacheEntries;
+            if (limit == 0 || items.Count > limit || tip.Depth >= limit || tip.Depth != 0 && basis.Proof == null) return null;
+            ManifestStamp[] proof = tip.Depth == 0 ? [new(id, digest)] : [new(id, digest), .. basis.Proof!];
+            var table = items.ForCache(limit, tip);
+            var tree = new Lazy<TreeManifest>(() => new(table.Values.Select(x => x.Entry).ToArray(), true, deferTreeHash: true));
+            return new(proof, tip.Depth == 0 ? tip : null, new(table, tree, files, (long)bytes,
+                tip.Depth, tip.PolicyVersion, proof, basis.SharedOrigin(table)));
+        }
+    }
+
+    internal PublishResult CommitChanges(string branch, GenerationId expected, List<ChangeSet.Operation> operations, CancellationToken ct)
+    {
+        using var access = Enter(ct); // Protect the entire base and its owners from reclamation, not from other writers.
+        var observed = Head(branch);
+        if (observed != expected) return new(false, observed);
+        EnsureAvailable(expected);
+        var basis = ReadSnapshot(expected, ct);
+        if (basis.PolicyVersion != Options.PolicyVersion) throw new InvalidOperationException("Path policy changed. Recapture the tree first.");
+        var id = GenerationId.New();
+        var plan = new ChangePlan(this, basis, id, ct);
+        ReadView? next = null;
+        bool changed = plan.Prepare(operations);
+        if (changed)
+        {
+            Revision? tip = null;
+            var digest = Stage(id, stage => tip = plan.Build(stage, expected), ct);
+            next = plan.Snapshot(tip!, digest!);
+        }
+
+        // As in Publish, an interrupted or losing candidate is unreachable and eligible for normal GC.
+        using var guard = LockBranch(branch, ct);
+        observed = Head(branch);
+        if (observed != expected) return new(false, observed);
+        ct.ThrowIfCancellationRequested();
+        if (!changed) return new(true, expected);
+        Write(HeadPath(branch), new Pointer(branch, id));
+        if (next != null) readView = next;
+        return new(true, id);
+    }
+}

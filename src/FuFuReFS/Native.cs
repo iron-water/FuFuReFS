@@ -254,14 +254,16 @@ internal static unsafe class Native
         }
     }
 
-    internal static void CloneRanges(SafeFileHandle source, SafeFileHandle destination, long aligned, CancellationToken ct)
+    internal static void CloneRanges(SafeFileHandle source, SafeFileHandle destination, long aligned, CancellationToken ct,
+        long sourceOffset = 0, long destinationOffset = 0)
     {
         nint srcHandle = source.DangerousGetHandle();
         for (long offset = 0; offset < aligned;)
         {
             ct.ThrowIfCancellationRequested();
             long count = Math.Min(1L << 30, aligned - offset);
-            var range = new Duplicate { Source = srcHandle, From = offset, To = offset, Length = count };
+            var range = new Duplicate { Source = srcHandle, From = checked(sourceOffset + offset),
+                To = checked(destinationOffset + offset), Length = count };
             Check(DuplicateRanges(destination, DuplicateExtents, ref range, sizeof(Duplicate), 0, 0, out _, 0));
             offset += count;
         }

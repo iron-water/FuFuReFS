@@ -94,10 +94,17 @@ public static class SharedDependencies
 {
     private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "CON", "PRN", "AUX", "NUL",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     };
+
+    internal static bool IsDeviceName(string name)
+    {
+        int dot = name.IndexOf('.');
+        return ReservedNames.Contains((dot < 0 ? name : name[..dot]).TrimEnd(' '));
+    }
 
     /// <summary>Declares a read-only shared dependency mounted as a Windows junction.</summary>
     public static SharedDependency ReadOnly(string name, string source) =>
@@ -213,8 +220,7 @@ public static class SharedDependencies
         {
             if (name.EndsWith('.') || name.EndsWith(' '))
                 throw new ArgumentException("Windows dependency names must not end with a dot or a space.", nameof(name));
-            var stem = name.Split('.')[0].TrimEnd(' ');
-            if (ReservedNames.Contains(stem))
+            if (IsDeviceName(name))
                 throw new ArgumentException("Windows reserved names cannot be dependency names: " + name, nameof(name));
         }
         return name;

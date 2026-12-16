@@ -152,6 +152,50 @@ Open the view before retiring the manifest. `OpenTree` loads and validates the e
 
 See the [large-tree measurements](benchmarks/Scale/results/) and [reproducible benchmark](benchmarks/Scale/README.md).
 
+### Edit a branch without creating a working directory
+
+Reference `src/FuFuReFS.Store/FuFuReFS.Store.csproj`. The following example uses a new store, an existing source directory without a `notes` entry and a new execution path. Keep the three locations separate.
+
+```csharp
+using FuFuReFS.Store;
+
+var store = SnapshotStore.Open(args[0]);
+var seed = store.Initialize("main", args[1]);
+using var task = store.CreateLogicalWorkspace("job-42", seed);
+using var changes = task.BeginChanges();
+changes.CreateDirectory("notes");
+changes.Write("notes/draft.txt", "state=pending\n"u8);
+changes.Copy("notes/draft.txt", "notes/original.txt");
+changes.EditText("notes/draft.txt", "pending", "ready");
+changes.Move("notes/draft.txt", "notes/status.txt");
+var result = changes.Commit();
+if (!result.Published)
+{
+    Console.WriteLine($"Branch advanced to {result.Head}. Review changes before retrying.");
+    return;
+}
+
+foreach (var hit in task.FindText("ready", "notes/*.txt"))
+    Console.WriteLine($"{hit.Path} ({hit.Line}, {hit.Column})");
+
+// Only request a directory when an external tool needs ordinary files.
+string root = task.GetExecutionRoot(args[2]);
+File.AppendAllText(Path.Combine(root, "notes", "status.txt"), "checked\n");
+var published = task.PublishExecution();
+if (published.Published && published.WorkspaceUpdateError == null)
+    task.DiscardExecution();
+else
+    Console.WriteLine($"Review the checkpoint in {root} against {published.Head}.");
+```
+
+`OpenLogicalWorkspace(branch)` observes an existing branch. Each session has a single writer. `Stat`, `ListDirectory`, `Glob`, `Manifest`, `OpenRead`, `VisitFiles` and `FindText` see the last observed commit. Call `Refresh()` to observe another writer. `FindText` returns the first literal hit on each matching line, up to 100 by default, with one-based line and UTF-16 column numbers. It skips links, invalid UTF-8, NUL-containing files and files over the byte limit (default 4 MiB). Use `VisitFiles` to stream multiple files under one index validation.
+
+- `store.BeginChanges(branch, expectedHead)` also works without a session. The batch copies input bytes and checks operations in order at `Commit()`. Use exact names of tracked regular files and directories. Create parents first. Move and copy require absent destinations. Directory operations reject links and protected descendants. Pass `recursive: true` to `Delete` for a nonempty directory.
+- A commit consumes the batch, including on cancellation, failure or conflict. A stale head returns `Published == false` with the observed branch head. Review the changes and create a fresh batch. An empty batch or a verified identical overwrite can succeed with the same head. A branch persists until explicitly retired with `DeleteBranch`. An old observation alone cannot keep historical content alive through collection.
+- `EditText` requires one exact UTF-8 match and defaults to a 4 MiB input limit. `ReplaceRange(path, offset, removeLength, replacement)` uses zero-based byte offsets in the current batch. It streams retained source bytes and can clone aligned ReFS clusters. The source, including removed bytes, and the flushed staged result still undergo full SHA-256 checks. Input buffers count toward memory use. Loading a cold index, moving a directory or compacting a revision can still touch the whole namespace.
+- `GetExecutionRoot` returns a complete writable directory. Repeating the same path preserves pending edits. Logical reads and edits resume after `DiscardExecution()`. Stop writers before `PublishExecution()`, which checkpoints and keeps the directory open even on a conflict. Check both `Published` and `WorkspaceUpdateError`. `TakeWorkspace()` ends the session and transfers ownership for explicit recovery or merge. Disposing the session releases its lease and leaves outstanding files recoverable with `OpenWorkspace`.
+- For sequential trusted tasks, enable [workspace reuse](#optional-workspace-cleanup-and-reuse) before acquiring the directory. Once all processes and handles are closed, `ReforkExecution()` discards unpublished edits and hands the same path to the next task at the current branch head. See the [workspace benchmark](benchmarks/WorkspaceReuse/README.md) for costs including cleanup.
+
 ### Optional small-file sharing in SnapshotStore
 
 ```csharp
@@ -170,7 +214,7 @@ Existing aliases work after reopen without enabling the option. GC and backup fo
 
 ### Read and copy budgets
 
-`ReadIndexCacheEntries` (default 65,536, zero disables) limits the last validated snapshot by entries, including directories. `Manifest`, `OpenRead`, `VisitFiles` and full-root forks can reuse that immutable namespace. Disk checksums are still verified for the storage chain, and mutable workspace indexes stay private. The limit is not a process memory ceiling. `MaxCopyWorkers` optionally caps concurrent Apply copy tasks **across operations on one store instance**; zero leaves each operation with its own parallelism. It does not cap hashing, synchronous deletion or other processes. See the [performance matrix](benchmarks/PerformanceMatrix/README.md) for the measured tradeoffs.
+`ReadIndexCacheEntries` (default 65,536, zero disables) limits the last validated snapshot by entries, including directories. `Manifest`, `OpenRead`, `VisitFiles` and full-root forks can reuse that immutable namespace. When creating sibling logical branches, keep the same `SnapshotStore` instance. While a sparse change set still shares the flat base, a sibling can reuse its validated index. A different index load, exceeding the budget or compacting the chain can evict it. Disk checksums are still verified for the storage chain, and mutable workspace indexes stay private. The limit is not a process memory ceiling. `MaxCopyWorkers` optionally caps concurrent Apply copy tasks **across operations on one store instance**; zero leaves each operation with its own parallelism. It does not cap hashing, synchronous deletion or other processes. See the [performance matrix](benchmarks/PerformanceMatrix/README.md) for the measured tradeoffs.
 
 ### Optional workspace cleanup and reuse
 

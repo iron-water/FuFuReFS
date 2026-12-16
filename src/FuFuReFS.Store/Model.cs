@@ -230,7 +230,7 @@ public sealed partial class SnapshotStore
         using var guard = LockBranch(branch, default);
         var chain = Options.ReadIndexCacheEntries == 0 ? null : new List<ManifestStamp>();
         var index = LoadIndex(from, requireAvailable: true, out var revision, chain);
-        var proof = RememberIndex(index, revision, chain, sharedWithWriter: true);
+        var proof = RememberIndex(index, revision, chain, sharedWithWriter: true).Proof;
         Write(HeadPath(branch), new Pointer(branch, from), false);
         // A subsequent fork can verify the chain and take exclusive ownership of this mutable copy.
         lock (spareGate) spare = (revision, index, proof);

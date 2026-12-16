@@ -2,6 +2,9 @@ namespace FuFuReFS.Store;
 
 public sealed partial class Workspace
 {
+    internal bool CanRefork => binding.Owned && recyclePool != null;
+    internal bool HasLease => lease != null;
+
     /// <summary>Consume this registered branch fork and issue a fresh workspace at the same path.
     /// Only for sequential, trusted tasks after all processes and file handles have exited. Local edits
     /// are discarded. Unlike Destroy followed by Fork, the path need not disappear between leases.</summary>

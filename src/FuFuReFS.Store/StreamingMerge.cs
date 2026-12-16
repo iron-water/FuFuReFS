@@ -16,7 +16,7 @@ public sealed partial class SnapshotStore
         throw new InvalidDataException("Invalid merge input: " + item.Path);
     }
 
-    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    internal static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private bool IsText(Item item, CancellationToken ct)
     {
         using var input = ReadContent(item);

@@ -178,6 +178,11 @@ public sealed partial class SnapshotStore
         using var meter = Measure(StorePhase.LoadIndex);
         if (requireAvailable) EnsureAvailable(id);
         tip = ReadManifest(id, false, out _, proof);
+        return ReplayIndex(tip, proof);
+    }
+
+    private DirectoryIndex ReplayIndex(Revision tip, List<ManifestStamp>? proof)
+    {
         var chain = new Stack<Revision>();
         var r = tip;
         while (true)
@@ -239,7 +244,7 @@ public sealed partial class SnapshotStore
     public Stream OpenRead(GenerationId id, string path)
     {
         using var access = Enter();
-        if (!ReadItems(id).TryGetValue(ReFS.CheckedRelative(path), out var item) || item.Entry.Kind != EntryKind.File)
+        if (ReadItems(id).Get(ReFS.CheckedRelative(path)) is not { Entry.Kind: EntryKind.File } item)
             throw new FileNotFoundException(path);
         string file = Source(item);
         ReFS.NoLinks(file);
