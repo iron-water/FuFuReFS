@@ -5,6 +5,8 @@ using System.Globalization;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 // Multi-tenant amortization matrix. Everything else in this file stays the single-round probe.
+if (args.Length > 0 && args[0] == "--logical")
+    return WorkspaceReuse.LogicalChanges.Run(args[1..]);
 if (args.Length > 0 && args[0] == "--deferred")
     return await WorkspaceReuse.Deferred.Run(args[1..]);
 if (args.Length == 5 && args[0] == "--import-side")
