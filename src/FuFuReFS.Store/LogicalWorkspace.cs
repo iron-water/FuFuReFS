@@ -50,15 +50,15 @@ public sealed partial class LogicalWorkspace : IDisposable
     public Stream OpenRead(string path) { Check(); return store.OpenRead(Head, path); }
     public ChangeSet BeginChanges() { Check(); return new(store, Branch, Head, this); }
 
-    internal PublishResult Commit(GenerationId expected, List<ChangeSet.Operation> changes, CancellationToken ct)
+    internal PublishResult Commit(GenerationId expected, List<ChangeSet.Operation> changes, CancellationToken ct, bool guarded)
     {
         Check();
         ct.ThrowIfCancellationRequested();
-        if (expected != Head) return new(false, store.Head(Branch));
+        if (!guarded && expected != Head) return new(false, store.Head(Branch));
         busy = true;
         try
         {
-            var result = store.CommitChanges(Branch, expected, changes, ct);
+            var result = store.CommitChanges(Branch, expected, changes, ct, guarded);
             if (result.Published) Head = result.Head;
             return result;
         }

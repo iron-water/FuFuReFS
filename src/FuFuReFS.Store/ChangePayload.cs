@@ -9,17 +9,17 @@ public sealed partial class SnapshotStore
 {
     // Literal slices refer to private queue buffers. Source slices are always disjoint and ordered,
     // so even a batch of splices needs just one sequential pass over the original immutable bytes.
-    private readonly record struct Piece(long Offset, long Length, byte[]? Literal);
+    private readonly record struct Piece(long Offset, long Length, byte[]? Literal, ChangeSet.FrozenInput? Input = null);
     private sealed class FileRecipe(Item? source, List<Piece> pieces)
     {
         internal Item? Source => source;
         internal IReadOnlyList<Piece> Pieces => pieces;
         internal string? LiteralDigest { get; private init; }
-        internal static FileRecipe Create(byte[] content, string? digest) =>
-            new(null, [new(0, content.Length, content)]) { LiteralDigest = digest };
+        internal static FileRecipe Create(Piece content, string? digest) =>
+            new(null, [content]) { LiteralDigest = digest };
         internal static FileRecipe FromOwner(Item item) => new(item, [new(0, item.Entry.Length, null)]);
 
-        internal FileRecipe Splice(long start, long remove, byte[] insert, CancellationToken ct)
+        internal FileRecipe Splice(long start, long remove, Piece insert, CancellationToken ct)
         {
             var result = new List<Piece>();
             long position = 0, end = start + remove;
@@ -32,24 +32,23 @@ public sealed partial class SnapshotStore
                     result.Add(piece with { Length = Math.Min(start, next) - position });
                 if (!inserted && next >= start)
                 {
-                    if (insert.Length > 0) result.Add(new(0, insert.Length, insert));
+                    if (insert.Length > 0) result.Add(insert);
                     inserted = true;
                 }
                 if (next > end)
                 {
                     long skip = Math.Max(0, end - position);
-                    result.Add(new(piece.Offset + skip, piece.Length - skip, piece.Literal));
+                    result.Add(piece with { Offset = piece.Offset + skip, Length = piece.Length - skip });
                 }
                 position = next;
             }
-            if (!inserted && insert.Length != 0) result.Add(new(0, insert.Length, insert));
+            if (!inserted && insert.Length != 0) result.Add(insert);
             return new(source, result);
         }
     }
 
-    private (int Offset, int Length) FindUnique(FileRecipe recipe, int length, string oldText, CancellationToken ct)
+    private ChangeSet.Operation TextSplice(FileRecipe recipe, int length, ChangeSet.Operation op, CancellationToken ct)
     {
-        var needle = StrictUtf8.GetBytes(oldText);
         var buffer = ArrayPool<byte>.Shared.Rent(length);
         try
         {
@@ -61,6 +60,7 @@ public sealed partial class SnapshotStore
                 ct.ThrowIfCancellationRequested();
                 var segment = bytes.Slice(at, checked((int)piece.Length));
                 if (piece.Literal != null) piece.Literal.AsSpan((int)piece.Offset, segment.Length).CopyTo(segment);
+                else if (piece.Input != null) piece.Input.Read(piece.Offset, segment);
                 else
                 {
                     input!.Position = piece.Offset;
@@ -70,12 +70,56 @@ public sealed partial class SnapshotStore
             }
             if (at != length || bytes.Contains((byte)0)) throw new InvalidDataException("Expected UTF-8 text.");
             _ = StrictUtf8.GetCharCount(bytes);
+            if (op.Kind == ChangeSet.Kind.ReplaceLines)
+            {
+                int pos = bytes.StartsWith("\uFEFF"u8) ? 3 : 0, start = pos;
+                for (int line = 1; pos < bytes.Length; line++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (line == op.Offset) start = pos;
+                    int end = bytes[pos..].IndexOfAny((byte)'\r', (byte)'\n');
+                    pos = end < 0 ? length : pos + end + 1;
+                    if (pos < length && bytes[pos - 1] == '\r' && bytes[pos] == '\n') pos++;
+                    if (line == op.RemoveLength) return op with { Offset = start, RemoveLength = pos - start };
+                }
+                throw new ArgumentOutOfRangeException(nameof(op), "Line range outside file.");
+            }
+            var needle = StrictUtf8.GetBytes(op.Target!);
             int offset = bytes.IndexOf(needle);
-            if (offset < 0 || bytes[(offset + 1)..].IndexOf(needle) >= 0)
+            if (offset < 0) throw new InvalidDataException("Text edit requires a match.");
+            if (op.Kind == ChangeSet.Kind.EditAll) return ReplaceMatches(bytes, needle, op, ct);
+            if (bytes[(offset + 1)..].IndexOf(needle) >= 0)
                 throw new InvalidDataException("Text edit requires exactly one match.");
-            return (offset, needle.Length);
+            return op with { Offset = offset, RemoveLength = needle.Length };
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    private static ChangeSet.Operation ReplaceMatches(ReadOnlySpan<byte> bytes, byte[] needle, ChangeSet.Operation op, CancellationToken ct)
+    {
+        // Bound expansion before allocating, even for a one-byte needle and a very large replacement.
+        long size = bytes.Length;
+        var remaining = bytes;
+        while (remaining.IndexOf(needle) is int match && match >= 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            size += op.Bytes!.Length - needle.Length;
+            if (size > op.MaxBytes) throw new NotSupportedException("Expanded text exceeds maxBytes.");
+            remaining = remaining[(match + needle.Length)..];
+        }
+        byte[] result = new byte[(int)size];
+        var output = result.AsSpan();
+        remaining = bytes;
+        while (remaining.IndexOf(needle) is int match && match >= 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            remaining[..match].CopyTo(output);
+            op.Bytes!.CopyTo(output[match..]);
+            output = output[(match + op.Bytes!.Length)..];
+            remaining = remaining[(match + needle.Length)..];
+        }
+        remaining.CopyTo(output);
+        return op with { Offset = 0, RemoveLength = bytes.Length, Bytes = result };
     }
 
     private FileStream OpenOwner(Item item)
@@ -147,6 +191,20 @@ public sealed partial class SnapshotStore
                         resultHash?.AppendData(remaining[..n]);
                         output.Write(remaining[..n]);
                         remaining = remaining[n..];
+                    }
+                    continue;
+                }
+                if (piece.Input != null)
+                {
+                    buffer ??= ArrayPool<byte>.Shared.Rent(128 << 10);
+                    for (long at = 0; at < piece.Length;)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var chunk = buffer.AsSpan(0, (int)Math.Min(buffer.Length, piece.Length - at));
+                        piece.Input.Read(piece.Offset + at, chunk);
+                        resultHash?.AppendData(chunk);
+                        output.Write(chunk);
+                        at += chunk.Length;
                     }
                     continue;
                 }

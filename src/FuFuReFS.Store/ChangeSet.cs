@@ -2,11 +2,12 @@ namespace FuFuReFS.Store;
 
 /// <summary>One ordered, optimistic batch against an immutable branch head. No directory, lock or GC pin
 /// is held while editing. Operations are checked in sequence at Commit. Dispose abandons an unused batch.</summary>
-public sealed class ChangeSet : IDisposable
+public sealed partial class ChangeSet : IDisposable
 {
-    internal enum Kind { Write, ReplaceRange, EditText, CreateDirectory, Move, Copy, Delete }
+    internal enum Kind { Write, ReplaceRange, Append, EditText, EditAll, ReplaceLines, CreateDirectory, Move, Copy, Delete, Require }
     internal sealed record Operation(Kind Kind, string Path, string? Target = null, byte[]? Bytes = null,
-        long Offset = 0, long RemoveLength = 0, bool Recursive = false, int MaxBytes = 0);
+        long Offset = 0, long RemoveLength = 0, bool Recursive = false, int MaxBytes = 0, bool Overwrite = false,
+        FrozenInput? Input = null, Item? Restore = null);
     private readonly SnapshotStore store;
     private readonly string branch;
     private readonly LogicalWorkspace? session;
@@ -48,18 +49,38 @@ public sealed class ChangeSet : IDisposable
     /// <summary>Move a regular file or a tracked, link-free subtree to an absent name.</summary>
     public void Move(string from, string to) => Add(new(Kind.Move, from, to));
     /// <summary>Copy a file or subtree by immutable owner reference; materialization still creates independent files.</summary>
-    public void Copy(string from, string to) => Add(new(Kind.Copy, from, to));
+    public void Copy(string from, string to) => Copy(from, to, false);
+    /// <summary>Explicit overwrite applies only to a regular file copied onto another regular file.</summary>
+    public void Copy(string from, string to, bool overwrite) => Add(new(Kind.Copy, from, to, Overwrite: overwrite));
     public void Delete(string path, bool recursive = false) => Add(new(Kind.Delete, path, Recursive: recursive));
 
     /// <summary>Consume this batch, even on failure. A stale head returns Published=false and never rebases implicitly.</summary>
-    public PublishResult Commit(CancellationToken ct = default)
+    public PublishResult Commit(CancellationToken ct = default) => Finish(false, ct);
+
+    /// <summary>Include an additional read dependency, including absence or the contents of a tracked directory.</summary>
+    public void RequireUnchanged(string path) => Add(new(Kind.Require, SnapshotStore.ChangePath(path)));
+
+    /// <summary>Allow unrelated changes while guarding all sources, destinations, parent directories and read
+    /// dependencies against the original generation. Concurrent races can still return Published=false.</summary>
+    public PublishResult CommitIfUnchanged(CancellationToken ct = default) => Finish(true, ct);
+
+    private PublishResult Finish(bool guarded, CancellationToken ct)
     {
         var pending = Interlocked.Exchange(ref operations, null) ?? throw new ObjectDisposedException(nameof(ChangeSet));
-        return session == null ? store.CommitChanges(branch, ExpectedHead, pending, ct)
-            : session.Commit(ExpectedHead, pending, ct);
+        try
+        {
+            return session == null ? store.CommitChanges(branch, ExpectedHead, pending, ct, guarded)
+                : session.Commit(ExpectedHead, pending, ct, guarded);
+        }
+        finally { Release(pending); }
     }
 
-    public void Dispose() => Interlocked.Exchange(ref operations, null);
+    private static void Release(List<Operation>? pending)
+    {
+        if (pending != null) foreach (var op in pending) op.Input?.File.Dispose();
+    }
+
+    public void Dispose() => Release(Interlocked.Exchange(ref operations, null));
 }
 
 public sealed partial class SnapshotStore

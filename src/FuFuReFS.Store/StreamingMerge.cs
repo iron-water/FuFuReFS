@@ -96,6 +96,9 @@ public sealed partial class SnapshotStore
                 string path = e.RelativePath;
                 string destination = Path.Combine(stage, "files", ReFS.CheckedRelative(path));
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                if (e.Base != null) VerifyOwner(original.Items[path], null, ct);
+                VerifyOwner(ours.Items[path], null, ct);
+                VerifyOwner(theirs.Items[path], null, ct);
                 using var baseInput = e.Base == null ? null : ReadContent(original.Items[path]);
                 using var left = ReadContent(ours.Items[path]);
                 using var right = ReadContent(theirs.Items[path]);
@@ -124,10 +127,13 @@ public sealed partial class SnapshotStore
                 }
                 if (decision == MergeOutput.Delete) { File.Delete(destination); continue; }
                 if (merged.FileCount >= Options.MaxFiles) throw new NotSupportedException("Merged tree exceeds file count limit.");
+                if (decision != MergeOutput.Written) throw new InvalidDataException("Unknown content merge decision.");
+                string digest = Convert.ToHexString(hash.GetHashAndReset());
+                if (ReFS.HashFile(destination, ct) != digest) throw new InvalidDataException("Staged merge mismatch: " + path);
                 var info = new FileInfo(destination);
                 var template = ours.Items[path];
                 var stored = template.Entry with { RelativePath = path, FileId = null, Length = info.Length,
-                    LastWriteUtcTicks = info.LastWriteTimeUtc.Ticks, Sha256 = Convert.ToHexString(hash.GetHashAndReset()) };
+                    LastWriteUtcTicks = info.LastWriteTimeUtc.Ticks, Sha256 = digest };
                 File.SetAttributes(destination, info.Attributes | FileAttributes.ReadOnly);
                 merged.Set(path, template with { Entry = stored, Owner = id, OwnerPath = null });
             }

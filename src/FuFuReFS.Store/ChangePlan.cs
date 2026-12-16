@@ -25,12 +25,7 @@ public sealed partial class SnapshotStore
 
         private string Name(string raw)
         {
-            string path = ReFS.CheckedRelative(raw);
-            _ = StrictUtf8.GetByteCount(path); // JSON must round-trip the exact name, not a replacement character.
-            if (OperatingSystem.IsWindows())
-                foreach (var part in path.Split(Path.DirectorySeparatorChar))
-                    if (part.Length > 255 || SharedDependencies.IsDeviceName(part))
-                        throw new ArgumentException("Expected a valid Windows file name: " + part, nameof(raw));
+            string path = ChangePath(raw);
             string parent = Path.GetDirectoryName(path)!;
             if (parent.Length != 0 && Check(parent)?.Entry.Kind != EntryKind.Directory)
                 throw new DirectoryNotFoundException(parent);
@@ -58,6 +53,7 @@ public sealed partial class SnapshotStore
             foreach (var op in operations)
             {
                 ct.ThrowIfCancellationRequested();
+                if (op.Kind == ChangeSet.Kind.Require) continue; // dependency belongs to the immutable baseline
                 string path = Name(op.Path);
                 var item = Check(path);
                 switch (op.Kind)
@@ -68,6 +64,9 @@ public sealed partial class SnapshotStore
                         break;
                     case ChangeSet.Kind.Write:
                     case ChangeSet.Kind.ReplaceRange:
+                    case ChangeSet.Kind.Append:
+                    case ChangeSet.Kind.EditAll:
+                    case ChangeSet.Kind.ReplaceLines:
                     case ChangeSet.Kind.EditText:
                         Write(op, path, item);
                         break;
@@ -95,16 +94,30 @@ public sealed partial class SnapshotStore
         private void Write(ChangeSet.Operation op, string path, Item? old)
         {
             if (old?.Entry.Kind == EntryKind.Directory) throw new IOException("Cannot write a directory: " + path);
-            byte[] content = op.Bytes!;
+            if (op.Restore is { } restored)
+            {
+                if (restored.Path != path || restored.Policy != EntryPolicy.Track || restored.Entry.Kind != EntryKind.File ||
+                    restored.Entry.SnapshotOnly || restored.Owner == null) throw new IOException("Invalid restore source: " + path);
+                // SavePayloads verifies a reused owner under the same GC guard as the final CAS. A no-op
+                // still has to verify the existing bytes: it has no SavePayloads phase of its own.
+                if (restored.Same(old))
+                {
+                    store.VerifyOwner(old!, null, ct);
+                    return;
+                }
+                Set(path, restored with { Entry = restored.Entry with { FileId = null } });
+                return;
+            }
+            Piece content = new(0, op.Input?.Length ?? op.Bytes!.LongLength, op.Bytes, op.Input);
             FileRecipe recipe;
             long length;
             if (op.Kind == ChangeSet.Kind.Write)
             {
-                length = content.LongLength;
-                string? digest = null;
+                length = content.Length;
+                string? digest = op.Input?.Digest;
                 if (old != null && old.Owner != id && old.Entry.Length == length)
                 {
-                    digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content));
+                    digest ??= Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(op.Bytes!));
                     if (old.Entry.Sha256 == digest)
                     {
                         // Equal caller bytes alone cannot vouch for a reused payload on disk.
@@ -120,16 +133,17 @@ public sealed partial class SnapshotStore
                 if (old == null) throw new FileNotFoundException(path);
                 long size = old.Entry.Length;
                 var before = recipes.GetValueOrDefault(path) ?? FileRecipe.FromOwner(old);
-                if (op.Kind == ChangeSet.Kind.EditText)
+                if (op.Kind == ChangeSet.Kind.Append) op = op with { Offset = size };
+                if (op.Kind is ChangeSet.Kind.EditText or ChangeSet.Kind.EditAll or ChangeSet.Kind.ReplaceLines)
                 {
                     if (size > op.MaxBytes) throw new NotSupportedException("Text edit exceeds maxBytes: " + path);
-                    var match = store.FindUnique(before, (int)size, op.Target!, ct);
-                    op = op with { Offset = match.Offset, RemoveLength = match.Length };
+                    op = store.TextSplice(before, (int)size, op, ct);
+                    content = new(0, op.Bytes!.LongLength, op.Bytes);
                 }
                 if (op.Offset < 0 || op.Offset > size || op.RemoveLength < 0 || op.RemoveLength > size - op.Offset)
                     throw new ArgumentOutOfRangeException(nameof(op), "Range outside file: " + path);
                 if (op.RemoveLength == 0 && content.Length == 0) return;
-                length = checked(size - op.RemoveLength + content.LongLength);
+                length = checked(size - op.RemoveLength + content.Length);
                 recipe = before.Splice(op.Offset, op.RemoveLength, content, ct);
             }
             var mode = old?.Entry.Mode ?? (OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -144,8 +158,18 @@ public sealed partial class SnapshotStore
             string prefix = root.Path + Path.DirectorySeparatorChar;
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             string? dest = op.Kind == ChangeSet.Kind.Delete ? null : Name(op.Target!);
-            if (dest != null && (Check(dest) != null || dest.StartsWith(prefix, comparison)))
-                throw new IOException("Destination exists or is inside the source: " + dest);
+            if (dest != null)
+            {
+                var existing = Check(dest);
+                if (dest.StartsWith(prefix, comparison) || ReFS.PathComparer.Equals(dest, root.Path))
+                    throw new IOException("Destination is the source or inside it: " + dest);
+                if (existing != null)
+                {
+                    if (!op.Overwrite || root.Entry.Kind != EntryKind.File || existing.Entry.Kind != EntryKind.File)
+                        throw new IOException("Destination exists: " + dest);
+                    Set(dest, null);
+                }
+            }
 
             // Snapshot the subtree before touching the table. A directory cannot silently carry links
             // or excluded/snapshot-only descendants into another policy domain.
@@ -260,17 +284,36 @@ public sealed partial class SnapshotStore
             var table = items.ForCache(limit, tip);
             var tree = new Lazy<TreeManifest>(() => new(table.Values.Select(x => x.Entry).ToArray(), true, deferTreeHash: true));
             return new(proof, tip.Depth == 0 ? tip : null, new(table, tree, files, (long)bytes,
-                tip.Depth, tip.PolicyVersion, proof, basis.SharedOrigin(table)));
+                tip.Depth, tip.PolicyVersion, proof, tip.LogicalParents, basis.SharedOrigin(table)));
         }
     }
 
-    internal PublishResult CommitChanges(string branch, GenerationId expected, List<ChangeSet.Operation> operations, CancellationToken ct)
+    internal PublishResult CommitChanges(string branch, GenerationId expected, List<ChangeSet.Operation> operations,
+        CancellationToken ct, bool guarded = false)
     {
-        using var access = Enter(ct); // Protect the entire base and its owners from reclamation, not from other writers.
+        using var access = Enter(ct);
         var observed = Head(branch);
-        if (observed != expected) return new(false, observed);
+        if (!guarded && observed != expected) return new(false, observed);
         EnsureAvailable(expected);
-        var basis = ReadSnapshot(expected, ct);
+        var original = ReadSnapshot(expected, ct);
+        for (int retry = 0; ; retry++)
+        {
+            var basis = original;
+            if (observed != expected)
+            {
+                EnsureAvailable(observed);
+                basis = ReadSnapshot(observed, ct);
+                if (!PathsUnchanged(original, basis, operations, ct)) return new(false, observed);
+            }
+            var result = CommitAgainst(branch, observed, basis, operations, ct);
+            if (result.Published || !guarded || retry == 3) return result;
+            observed = result.Head; // Always compare with the original expectation, not the preceding attempt.
+        }
+    }
+
+    private PublishResult CommitAgainst(string branch, GenerationId expected, ReadState basis,
+        List<ChangeSet.Operation> operations, CancellationToken ct)
+    {
         if (basis.PolicyVersion != Options.PolicyVersion) throw new InvalidOperationException("Path policy changed. Recapture the tree first.");
         var id = GenerationId.New();
         var plan = new ChangePlan(this, basis, id, ct);
@@ -285,7 +328,7 @@ public sealed partial class SnapshotStore
 
         // As in Publish, an interrupted or losing candidate is unreachable and eligible for normal GC.
         using var guard = LockBranch(branch, ct);
-        observed = Head(branch);
+        var observed = Head(branch);
         if (observed != expected) return new(false, observed);
         ct.ThrowIfCancellationRequested();
         if (!changed) return new(true, expected);

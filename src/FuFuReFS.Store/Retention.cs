@@ -142,16 +142,10 @@ public sealed partial class SnapshotStore
     public BackupPlan PlanBackup(CancellationToken ct = default)
     {
         using var guard = Enter(ct, true);
-        var live = Trace(null, ct);
-        var data = live.Files.GroupBy(f => f.Value.Entry.Sha256!).Select(g =>
-        {
-            ct.ThrowIfCancellationRequested();
-            var source = g.First();
-            if (ReFS.HashFile(source.Key, ct) != g.Key) throw new InvalidDataException("Damaged backup source: " + source.Key);
-            return new BackupFile(g.Key, source.Value.Entry.Length, source.Key,
-                g.Select(x => Path.GetRelativePath(Root, x.Key)).ToArray());
-        }).ToArray();
-        return new(live.Metadata, data);
+        var plan = LockedBackupPlan(ct);
+        foreach (var file in plan.Files)
+            if (ReFS.HashFile(file.Source, ct) != file.Sha256) throw new InvalidDataException("Damaged backup source: " + file.Source);
+        return plan;
     }
 
     private long Truncate(RevisionInfo info)

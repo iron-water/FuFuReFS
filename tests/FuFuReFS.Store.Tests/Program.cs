@@ -10,6 +10,13 @@ string parent = args switch
 string root = Directory.CreateDirectory(Path.Combine(parent, "ff-history-" + Guid.NewGuid().ToString("N"))).FullName;
 try
 {
+    WorkspaceAccessChecks.Run(Path.Combine(root, "access"));
+    WorkspaceQueryChecks.Run(Path.Combine(root, "queries"));
+    ConcurrentChangeChecks.Run(Path.Combine(root, "concurrent"));
+    FileHistoryChecks.Run(Path.Combine(root, "file-history"));
+    StoreDiagnosticsChecks.Run(Path.Combine(root, "diagnostics"));
+    ChunkStoreChecks.Run(Path.Combine(root, "chunks"));
+    LocalBackupChecks.Run(Path.Combine(root, "local-backup"));
     ChangeSetChecks.Run(Path.Combine(root, "changes"), args.Length > 0);
     LogicalWorkspaceChecks.Run(Path.Combine(root, "logical"), args.Length > 0);
     RangeChecks.Run(Path.Combine(root, "ranges"), args.Length > 0);

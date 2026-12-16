@@ -50,7 +50,7 @@ public sealed partial class SnapshotStore
     }
 
     private sealed record ReadState(SnapshotItems Items, Lazy<TreeManifest> Manifest,
-        long FileCount, long Bytes, int Depth, string PolicyVersion, ManifestStamp[]? Proof, ReadState? Origin = null)
+        long FileCount, long Bytes, int Depth, string PolicyVersion, ManifestStamp[]? Proof, GenerationId[] Parents, ReadState? Origin = null)
     {
         public TreeManifest Tree => Manifest.Value;
 
@@ -80,7 +80,7 @@ public sealed partial class SnapshotStore
         if (cache && (sharedWithWriter || items.EnsureCapacity(0) > Options.ReadIndexCacheEntries))
             items = new Dictionary<string, Item>(items, ReFS.PathComparer);
         var state = new ReadState(new(items), new(() => tree), tree.FileCount, tree.LogicalBytes, tip.Depth, tip.PolicyVersion,
-            cache ? chain!.ToArray() : null);
+            cache ? chain!.ToArray() : null, tip.LogicalParents);
         if (state.Proof != null)
         {
             // Only retain full, canonical roots. A delta may retain far more entries than its visible tree.
