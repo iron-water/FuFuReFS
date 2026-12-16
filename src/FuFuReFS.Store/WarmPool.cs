@@ -60,9 +60,20 @@ public sealed record WarmPoolOptions
     /// discarded and rebuilt instead of rolled forward in place. The fraction is the number of changed manifest entries
     /// (directories included) over the number of entries in the new head: a change of one file in a ten entry tree is
     /// <c>0.1</c>. Zero rebuilds on any change. Many deletions can exceed even a ratio of one. A roll forward uses a
-    /// <see cref="WarmPoolOptions.MaxConcurrency"/> build slot, so it never adds fork concurrency.
+    /// <see cref="WarmPoolOptions.MaxConcurrency"/> build slot, so it never adds fork concurrency. A delta that exceeds
+    /// this ratio is still repaired in place when <see cref="RepairByteRatio"/> allows it.
     /// </summary>
     public double AdvanceRatio { get; init; } = 0.2;
+
+    /// <summary>
+    /// Extra budget for repairing an idle entry in place when more than <see cref="AdvanceRatio"/> of the entries
+    /// changed but the change is cheap in bytes. The fraction is the bytes the repair deletes and rewrites over the
+    /// bytes the entry holds now: a tree with one large file and many tiny ones may replace several tiny files without
+    /// cloning the whole tree again. Such a repair never replaces more than half of the entries of the new head, and a
+    /// change that also exceeds that cap is rebuilt as usual. Zero disables the byte budget and leaves the entry ratio
+    /// as the only rule. It changes only which trees are patched; identity, journal and content proofs are the same.
+    /// </summary>
+    public double RepairByteRatio { get; init; } = 0.05;
 
     /// <summary>
     /// Rewrite internal absolute links after a pooled directory is renamed to its final destination. This is equivalent to
@@ -78,6 +89,8 @@ public sealed record WarmPoolOptions
         if (QueueLimit < 0) throw new ArgumentOutOfRangeException(nameof(QueueLimit), "QueueLimit must not be negative.");
         if (double.IsNaN(AdvanceRatio) || AdvanceRatio < 0 || AdvanceRatio > 1)
             throw new ArgumentOutOfRangeException(nameof(AdvanceRatio), "AdvanceRatio must be between zero and one.");
+        if (double.IsNaN(RepairByteRatio) || RepairByteRatio < 0 || RepairByteRatio > 1)
+            throw new ArgumentOutOfRangeException(nameof(RepairByteRatio), "RepairByteRatio must be between zero and one.");
     }
 }
 
@@ -111,6 +124,8 @@ public readonly record struct WarmPoolSnapshot(bool Enabled, string Branch, int 
     public long RemovedFiles { get; init; }
     public long RetainedFiles { get; init; }
     public long RescannedDirectories { get; init; }
+    /// <summary>Repairs that the entry ratio alone rejected and only the byte budget allowed.</summary>
+    public long IncrementalRepairs { get; init; }
 }
 
 /// <summary>
@@ -143,7 +158,10 @@ public readonly record struct WarmPoolSnapshot(bool Enabled, string Branch, int 
 /// it so it is rebuilt from the current head otherwise. A roll forward takes a build slot, verifies every entry it removes
 /// against kind, timestamp and content hash (manifest file identities describe the directory the generation was captured
 /// from, not a copy), re-reads the head afterwards, and discards the entry when it is cancelled, fails or falls further
-/// behind. <see cref="WarmPool.EvictStale"/> stays a hard drop. A rent is a fork at the head observed when the entry was
+/// behind. When several idle entries are stale, repair is best-first: the entry the pool brought to a baseline most
+/// recently is tried first, and a rent that cannot patch it tries the next closest before forking directly, so one far
+/// entry never costs the pool its hit. <see cref="WarmPool.EvictStale"/> stays a hard drop. A rent is a fork at the
+/// head observed when the entry was
 /// built or rolled forward, just like a direct fork that started at that moment; a publish racing with the rent is not
 /// synchronized.</item>
 /// <item>Rent prefers a ready entry, moves it to the destination, rewrites internal absolute links, and calls
@@ -248,7 +266,8 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
             {
                 Advanced = Interlocked.Read(ref advanced), AdvanceFailed = Interlocked.Read(ref advanceFailed),
                 Recycled = recycled, Reforked = reforked, RecycleMisses = recycleMisses, RepairedFiles = repairedFiles,
-                RemovedFiles = removedFiles, RetainedFiles = retainedFiles, RescannedDirectories = rescannedDirectories
+                RemovedFiles = removedFiles, RetainedFiles = retainedFiles, RescannedDirectories = rescannedDirectories,
+                IncrementalRepairs = Interlocked.Read(ref incrementalRepairs)
             };
         }
     }
@@ -364,7 +383,7 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     try
                     {
                         int advancedNow = 0, evictedNow = 0;
-                        Reconcile(head, token, ref advancedNow, ref evictedNow, one: true);
+                        ReconcileNearest(token, ref advancedNow, ref evictedNow);
                         entry = TakeReady(store.Head(branch), out staleIdle);
                     }
                     finally
@@ -474,7 +493,7 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                 var index = store.PrepareFork(head, path, cancellationToken, out var tracking);
                 materialized = true;
                 cancellationToken.ThrowIfCancellationRequested();
-                var entry = new WarmEntry(path, head, index, tracking);
+                var entry = new WarmEntry(path, head, index, tracking, Epoch: NextEpoch());
                 var latest = store.Head(branch);
                 if (latest != head)
                 {
@@ -626,18 +645,16 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
     /// <summary>
     /// Brings idle entries in line with <paramref name="head"/>. Runs inside one build slot, so rolling entries forward
     /// never adds fork concurrency. An entry either follows the head in place, or is deleted so the build loop replaces it.
+    /// Entries are visited closest-first, so an interrupted pass has repaired the cheapest leaves first.
     /// </summary>
-    private void Reconcile(GenerationId head, CancellationToken cancellationToken, ref int advancedNow, ref int evictedNow, bool one = false)
+    private void Reconcile(GenerationId head, CancellationToken cancellationToken, ref int advancedNow, ref int evictedNow)
     {
         var idle = new List<WarmEntry>();
         lock (gate)
         {
             KeepOnly(head, idle);
-            if (one && idle.Count > 1)
-            {
-                for (int i = 1; i < idle.Count; i++) ready.Enqueue(idle[i]);
-                idle.RemoveRange(1, idle.Count - 1);
-            }
+            // A branch head only moves forward, so the entry stamped most recently is the smallest delta to head.
+            idle.Sort((a, b) => b.Epoch.CompareTo(a.Epoch));
             advancing += idle.Count;
         }
 
@@ -710,9 +727,10 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     if (entry.Recycled is { } recycledTree)
                     {
                         recycledTree.VerifyIdle(entry.Path, cancellationToken);
-                        if (!store.ReconcileRecycled(entry.Path, recycledTree, head, options.AdvanceRatio,
-                            idle: true, cancellationToken, out _)) return new(RollOutcome.Discarded, entry);
-                        entry = entry with { Baseline = head };
+                        if (!store.ReconcileRecycled(entry.Path, recycledTree, head, options.AdvanceRatio, options.RepairByteRatio,
+                            idle: true, cancellationToken, out var recycledWork)) return new(RollOutcome.Discarded, entry);
+                        if (recycledWork.Incremental != 0) Interlocked.Increment(ref incrementalRepairs);
+                        entry = entry with { Baseline = head, Epoch = NextEpoch() };
                         continue;
                     }
                     var next = store.ReadRevision(head);
@@ -731,7 +749,10 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     foreach (var (path, item) in changes) Compare(index.Items.GetValueOrDefault(path), item);
                     int changed = before.Items.Keys.Union(after.Items.Keys, ReFS.PathComparer).Count();
                     int total = Math.Max(1, index.Items.Count - before.Items.Count + after.Items.Count);
-                    if (changed > total * options.AdvanceRatio) return new(RollOutcome.Discarded, entry);
+                    if (!WarmRepairBudget.InPlace(changed, total, ChangedBytes(before, after), index.Bytes,
+                        options.AdvanceRatio, options.RepairByteRatio, out bool relaxed))
+                        return new(RollOutcome.Discarded, entry);
+                    if (relaxed) Interlocked.Increment(ref incrementalRepairs);
                     var proof = entry.Tracking;
                     proof?.VerifyForAdvance(new(entry.Path, true, entry.Baseline, entry.Baseline,
                         SnapshotStore.Identity(entry.Path)), cancellationToken);
@@ -740,7 +761,10 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                     foreach (var path in before.Items.Keys) index.Set(path, null);
                     foreach (var item in after.Items.Values) index.Set(item.Path, item);
                     // Advance checks the retained IDs against the journal and hashes every replacement.
-                    entry = entry with { Baseline = head, Tracking = proof?.Advance(entry.Path, next, after, cancellationToken) };
+                    entry = entry with
+                    {
+                        Baseline = head, Epoch = NextEpoch(), Tracking = proof?.Advance(entry.Path, next, after, cancellationToken)
+                    };
                 }
             }
             catch (OperationCanceledException)
@@ -753,6 +777,15 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                 return new(RollOutcome.Failed, entry);
             }
         }
+    }
+
+    /// <summary>Bytes a private repair deletes and rewrites: every removed entry plus every written replacement.</summary>
+    private static long ChangedBytes(DirectoryIndex before, DirectoryIndex after)
+    {
+        long bytes = after.Bytes;
+        foreach (var item in before.Items.Values)
+            if (item.Entry.Kind == EntryKind.File) bytes += item.Entry.Length;
+        return bytes;
     }
 
     /// <summary>Completes one in-flight roll forward. Returns true when the directory was deleted for room.</summary>
@@ -956,7 +989,7 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
     }
 
     private readonly record struct WarmEntry(string Path, GenerationId Baseline, DirectoryIndex Index, ForkBaseline? Tracking,
-        RecycleProof? Recycled = null);
+        RecycleProof? Recycled = null, long Epoch = 0);
 }
 
 /// <summary>

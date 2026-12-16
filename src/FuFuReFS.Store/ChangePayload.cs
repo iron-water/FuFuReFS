@@ -167,7 +167,7 @@ public sealed partial class SnapshotStore
         using var resultHash = recipe.LiteralDigest == null ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
         using var original = recipe.Source == null ? null : OpenOwner(recipe.Source);
         using var originalHash = original == null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        uint cluster = original == null ? 0 : ReFS.ClusterForTree(Root, stage, Options.CloneOptions.Mode);
+        uint cluster = original == null || !OperatingSystem.IsWindows() ? 0 : ReFS.ClusterForTree(Root, stage, Options.CloneOptions.Mode);
         if (cluster != 0 && item.Entry.Length >= cluster)
         {
             if (recipe.Source!.Attributes.HasFlag(FileAttributes.SparseFile)) Native.TrySetSparse(output.SafeFileHandle);

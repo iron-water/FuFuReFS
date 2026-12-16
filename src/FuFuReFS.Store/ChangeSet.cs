@@ -13,6 +13,16 @@ public sealed partial class ChangeSet : IDisposable
     private readonly LogicalWorkspace? session;
     private List<Operation>? operations = [];
     public GenerationId ExpectedHead { get; }
+    private CommitMetadata? metadata;
+
+    /// <summary>Optional audit metadata recorded in the manifest of the generation this batch publishes:
+    /// caller, message, origin and correlation id. Validated strictly when set and never truncated;
+    /// assigning null clears it. A batch that publishes nothing records nothing.</summary>
+    public CommitMetadata? Metadata
+    {
+        get => metadata;
+        set => metadata = value?.Validated();
+    }
 
     internal ChangeSet(SnapshotStore store, string branch, GenerationId expectedHead, LogicalWorkspace? session = null)
     {
@@ -69,8 +79,8 @@ public sealed partial class ChangeSet : IDisposable
         var pending = Interlocked.Exchange(ref operations, null) ?? throw new ObjectDisposedException(nameof(ChangeSet));
         try
         {
-            return session == null ? store.CommitChanges(branch, ExpectedHead, pending, ct, guarded)
-                : session.Commit(ExpectedHead, pending, ct, guarded);
+            return session == null ? store.CommitChanges(branch, ExpectedHead, pending, ct, guarded, metadata)
+                : session.Commit(ExpectedHead, pending, ct, guarded, metadata);
         }
         finally { Release(pending); }
     }

@@ -1,6 +1,6 @@
 # FuFuReFS
 
-Create independent, writable copies of files or directory trees. On the same Windows ReFS volume, complete clusters can share storage until either copy is changed. On NTFS, across volumes, or on non-Windows systems, `Auto` copies bytes instead. There are no hard links between regular files in the two trees.
+Create independent, writable copies of files or directory trees. On the same Windows ReFS volume, complete clusters can share storage until either copy is changed. On Linux (btrfs, XFS with reflink, bcachefs, OCFS2) and macOS APFS, `FICLONE` and `clonefile` share a whole file instead. On NTFS, across volumes, on other filesystems, or when the platform reports no native clone, `Auto` copies bytes. The source and the copy never share writable hard links. `CloneDirectoryFidelity` can recreate hard-link groups within the copy.
 
 适合需要从一份基线创建多个可写副本的构建工具、测试运行器和本地工作区管理器。它是一个 **.NET 11** 库，不依赖 Git、外部运行时或第三方 NuGet 包，也不会创建、格式化或挂载卷。
 
@@ -41,17 +41,17 @@ Use `ReFS.CloneFile(source, destination)` for a single regular file. All operati
 
 | Mode | Behavior |
 | --- | --- |
-| `Auto` (default) | Clone eligible ranges on the same ReFS volume. Fall back to bytewise copying on unsupported volumes, or when the filesystem reports an unsupported operation or its block-reference limit. Other I/O errors propagate. |
-| `RequireBlockClone` | Require a compatible volume pair; do not silently fall back on a failed clone request. An empty file, a sub-cluster file, or an unaligned tail cannot share a full cluster. |
+| `Auto` (default) | Clone eligible ranges on the same ReFS volume, or the whole file on Linux and macOS. Fall back to bytewise copying on unsupported volumes or filesystems, or when the filesystem reports an unsupported operation or its block-reference limit. Other I/O errors propagate. |
+| `RequireBlockClone` | Require a compatible volume pair; do not silently fall back on a failed clone request. On Windows an empty file, a sub-cluster file, or an unaligned tail cannot share a full cluster. On Linux and macOS an empty file or one below the threshold copies physically, and a clone covers the whole file including any tail. |
 | `PhysicalCopy` | Explicit reads and writes, even on ReFS. Useful when rotating a heavily referenced baseline. |
 
 ### Options and performance tuning
 
-- `SmallFileBytes` defaults to `0`. Files smaller than a cluster always copy physically. A higher threshold trades possible latency savings for extra writes and space. Measure on your tree before changing it.
+- `SmallFileBytes` defaults to `0`. Files smaller than a cluster always copy physically; on Linux and macOS the threshold is `max(cluster, SmallFileBytes)`, and a file at or above it is cloned as a whole. A higher threshold trades possible latency savings for extra writes and space. Measure on your tree before changing it.
 - `MaxParallelism` (default `min(ProcessorCount, 8)`): bounds concurrent workers for one tree. Directory traversal uses parallel directory ownership with adaptive chunk stealing for large flat directories.
 - `PreserveTimestamps` (default `true`): preserve source file last-write timestamps (via `FileBasicInfo` on Windows). Set to `false` for ephemeral copies that do not rely on file mtimes to skip per-file timestamp updates.
 - `CopyBufferBytes` (default `1 MiB`): upper bound for per-worker pooled physical copy buffers; large physical copies also preallocate space on Windows.
-- `ReferenceLimitFallbacks` counts files physically recopied after Windows error 347. A Windows Dev Drive is **not** required for plain ReFS block cloning. `ReFS.Probe` caches immutable volume capabilities keyed by mounted volume GUID and serial number so remounts or reformats are reflected immediately.
+- `ReferenceLimitFallbacks` counts files physically recopied after Windows error 347. A Windows Dev Drive is **not** required for plain ReFS block cloning. `ReFS.Probe` caches immutable volume capabilities keyed by mounted volume GUID and serial number so remounts or reformats are reflected immediately. On Linux and macOS it reports the filesystem name, a volume identifier and the block size, and reads them on every call.
 
 ## Paths and links
 
@@ -60,7 +60,21 @@ Use `ReFS.CloneFile(source, destination)` for a single regular file. All operati
 - For a staged copy, set `Links = new LinkMapping(sourceRoot, eventualDestinationRoot)`. For an already moved tree, `ReFS.RebaseLinksAfterMove(newRoot, previousRoot)` retargets its internal absolute links in parallel without following them. Rebasing is in-place, not a transaction.
 - `ReFS.DeleteDirectory(path)` deletes trees bottom-up in parallel (using Windows POSIX delete semantics with `IGNORE_READONLY_ATTRIBUTE` where supported) without following symlinks or junctions.
 - A copy is visible while being built. On failure or cancellation, `CloneDirectory` cleans up the output it created; for atomic publication, clone to a new sibling and rename it when done. An abrupt process exit can leave that unpublished output for the caller to reclaim.
-- This is not a filesystem snapshot or backup tool. It preserves regular-file data, sparseness, and modification times, and Unix file modes on Unix. It does not replicate ACLs, alternate data streams, hard-link topology, or all directory metadata. Directory symlinks pointing outside the tree still grant access to their external targets.
+- This is not a filesystem snapshot or backup tool. It preserves regular-file data, sparseness, and modification times, and Unix file modes on Unix. It does not replicate ACLs or alternate data streams, and it leaves hard-link topology and directory metadata at the plain copy result unless [opt-in fidelity](#opt-in-fidelity) is used. Directory symlinks pointing outside the tree still grant access to their external targets.
+
+### Opt-in fidelity
+
+```csharp
+var report = ReFS.CloneDirectoryFidelity(source, destination,
+    fidelity: new FidelityOptions { HardLinks = FidelityHardLinks.Preserve });
+Console.WriteLine($"{report.CloneResult.Files} files; {report.HardLinkGroups} groups, " +
+    $"{report.HardLinksCreated} links, {report.HardLinkCopiesKept} copies kept");
+```
+
+- `CloneDirectoryFidelity` runs `CloneDirectory` with the same `CloneOptions`, then restores what a plain clone does not carry: the source hard-link groups **inside this call's destination**, source directory last-write times and Unix directory modes. It never links a copy to the source or to another clone, never links across two calls, and never follows a link while scanning, linking or restoring metadata. Every created link is verified through the platform file identity, and a member is replaced through a temporary name in its own directory, so a failed link leaves the entry in place.
+- `FidelityHardLinks.Ignore` reads no identities and leaves every file independent. `Preserve` (default) keeps independent copies instead of failing and counts them: `HardLinkCopiesKept` for a link that could not be created or a group whose member changed length or timestamp after cloning, `HardLinkIdentityFailures` for an unreadable identity, `HardLinkUnavailableReason` when the platform reports no identities at all. `Require` fails the whole call in those cases. `HardLinkGroups` counts source groups with at least two members in the finished copy, `HardLinksCreated` the members that now share one file; a created link that does not verify as the anchor identity fails the call. `Include`, `Exclude`, `Policy` and `ManifestSink` keep their `CloneDirectory` meaning: a member pruned by a filter is simply not part of the copy.
+- `PreserveDirectoryTimestamps` (default true, and still requiring `CloneOptions.PreserveTimestamps`) and `PreserveDirectoryModes` (Unix only) restore directory metadata deepest first and never through a cloned link; writing an entry updates its directory, so this runs after the last copy.
+- Keep the source stable and the destination exclusively owned, as for `CloneDirectory`. On failure or cancellation the call removes the output it created, including a partially restored read-only directory mode. A process exit leaves that unpublished output for the caller. The report is not a transaction and counts only what this call verified.
 
 ## Partial clones, tracked syncs, and verification
 
@@ -134,7 +148,7 @@ long deletedBlobs = store.CollectGarbage();
 - `RotatingCloneSource` assumes its original file remains immutable. It persists a reservation count across runs. At the threshold it verifies and publishes a physical replica. Counts are hints. Deletes, partial writes and outside clones change actual sharing. Keep `Auto` to recover from Windows error 347.
 - Sealing records the writable regular files in a new trusted file outside the tree before marking them read-only. Keep the recovery file for unsealing after interruption. This prevents accidental writes only. Deletion, renaming, clearing attributes and writes through other hard links are outside the guarantee. No ACLs are changed. File attributes can also affect other hard links to the same file.
 - `ContentStore` uses whole-file SHA-256, a versioned manifest and a private object directory. Import requires a stable source. An identical manifest ID represents one retained root even after repeated imports. GC marks all retained manifests before deleting unreferenced objects. Imports, manifest loads, verification, materializations and GC use an exclusive lock with a bounded wait. An interrupted import may leave unreachable blobs for GC. Keep the store private and unmodified by other programs.
-- Use the same ReFS volume for block sharing. Across volumes and on unsupported filesystems `Auto` copies bytes. `VerifyContents` on materialization checks blob hashes. `Rotations` and `RotationBytes` on the clone report track additional physical replicas separately. Materialization accepts `Include` and `Exclude` with the same pattern and link semantics as `CloneDirectory`. It rejects custom link mappings and sync trackers.
+- Use the same volume for block sharing: ReFS on Windows, or a filesystem `ReFS.Probe` reports as clone-capable on Linux and macOS. Across volumes and on unsupported filesystems `Auto` copies bytes. `VerifyContents` on materialization checks blob hashes. `Rotations` and `RotationBytes` on the clone report track additional physical replicas separately. Materialization accepts `Include` and `Exclude` with the same pattern and link semantics as `CloneDirectory`. It rejects custom link mappings and sync trackers.
 
 ### Reading a stored tree without materializing it
 
@@ -205,11 +219,61 @@ else
 - `Commit()` always checks the full branch head. Opt in to `CommitIfUnchanged()` for disjoint edits. It compares affected names, sources, destinations, ancestor directories, affected subtrees and additional `RequireUnchanged(path)` dependencies with the original generation. Independent sibling writes can proceed. This is a state comparison, not an event log. A conflict or exhausted retry budget consumes the batch. Pin historical inputs when needed.
 - `store.MergeBranches(source, destination, expectedHead, expectedSource: reviewedId)` publishes without a working directory. **Ours is the destination**, theirs the source. Use `expectedSource` to constrain a reviewed tip. Fast-forward, already-contained and three-way cases are distinguished by ancestry. Conflicting plans do not advance a branch. Content callbacks run outside the branch locks. Both tips are checked again before publication.
 
+### Merge rules, conflict sessions, patches and identity
+
+```csharp
+var rules = MergeRules.Parse("docs/** => ours\n**/*.txt => content-merge\n** => conflict\n");
+Console.WriteLine(rules.ExportText());                                         // canonical, order-preserving rule text
+var receipt = rules.MatchWithReceipt("docs/guide.md");                         // winning rule index, strategy, rules inspected
+
+var session = MergeSession.Open(store, "feature", "main", expectedHead, expectedSource, rules);
+foreach (var conflict in session.Conflicts) Console.WriteLine($"{conflict.RelativePath}: {conflict.Detail}");
+session.Resolve("assets/logo.bin", MergeSessionAction.Theirs);
+session.ResolveContent("notes/draft.txt", "state=ready\n"u8);
+using (var state = File.Create(privateSessionFile)) session.Save(state);
+using var saved = File.OpenRead(privateSessionFile);
+var resumed = MergeSession.Restore(store, saved);
+var published = resumed.Apply(TextMerge.Merge);
+if (!published.Published) Console.WriteLine($"Review the plan against {published.Head} before retrying.");
+
+string diff = store.ExportUnifiedPatch(from, to, new UnifiedPatchExportOptions { ContextLines = 3 });
+var preview = store.PreviewUnifiedPatch("main", store.Head("main"), diff);
+var applied = store.ApplyUnifiedPatch("main", preview.ExpectedHead, diff);
+```
+
+- `MergeRules.Parse` and `TryParse` read explicitly supplied `pattern => strategy` lines in order: blank lines and `#` comments are ignored, the first matching rule decides the path, and unknown strategies, invalid patterns, external-style directives or exceeded `MergeRuleTextOptions` bounds fail with `InvalidDataException` instead of being interpreted. Nothing is auto-loaded or executed and the parsed rules carry no callback. `ExportText` writes canonical text that parses back to the same table and refuses a pattern it cannot represent. `MatchWithReceipt` reports the winning rule index, pattern, strategy and how many rules were evaluated. `MergeRules.AutoText` is the ready-made line-merge rule set bound to `TextMerge.Merge`; `TextMerge.Preview` shows merged text and conflicts without writing.
+- `MergeSession` plans the same three-way classification as `MergeBranches`, bound to both tips, and lets the caller resolve one **literal** conflict or pending content merge at a time with `Ours`, `Theirs` or explicit `Content` bytes. A resolution never becomes a rule: it cannot act as a glob, cover a sibling or subtree, or override an automatic result, and a resolution that the merged tree cannot hold is rejected and not recorded. Every resolution and publication re-verifies both tips and re-plans against the store, so a moved tip or a changed path policy fails closed. `Apply(contentMerger)` publishes nothing while a conflict remains, while a content path has no merger, while the merger declines a path or while a tip moved; the result then reports the observed head, and the session stays open for `Unresolve`, `Reset`, export or retry. `Abandon` publishes nothing and closes the session. Only one session can publish a merge; a second one loses the compare-and-swap.
+- `Export` / `Save` / `MergeSession.LoadState` / `Restore` move a session across processes. The state carries both branch names, both bound tips, the merge base, the declarative rules with `MaxContentBytes` and `AuditMetadata`, and the resolutions (explicit content is base64 and re-verified against `Length` and `Sha256`); it never carries a delegate, so pass the content merger to `Apply` again. A restore rejects an unknown version, a duplicate or non-canonical path, a path already decided by the planner, a baseline that disagrees with the store, or content that does not match its digest.
+- `TextMerge.Merge` is a bounded three-way line merge (8 MiB and 50,000 lines per version) that writes no bytes until the whole output is conflict-free: non-text input, ambiguous overlaps and exhausted budgets become conflicts, and `TextMerge.Preview` shows the merged text with marked conflicts, or throws `InvalidDataException` for that input. `UnifiedPatch.Parse` reads a unified patch; `store.ExportUnifiedPatch(from, to, ...)` renders the changed mutable tracked text files of one path or of the whole tree. `PreviewUnifiedPatch` checks a patch against `expectedHead` and reports every file change plus the branch's `ObservedHead` without writing anything; `ApplyUnifiedPatch` validates context, removed lines, hunk coordinates, line counts, BOM characters and no-newline markers exactly at `expectedHead` before staging one `ChangeSet`: a stale head returns `Published == false` without rebasing, a rejected patch stages nothing, and `UnifiedPatchPreview.HeadMatches` says whether the reviewed head is still current. Export skips untracked and snapshot-only entries, but an oversized, non-UTF-8 or non-file change, and an explicitly requested path that cannot be exported, raise instead of being omitted. The option records bound patch, file, line, total and diff sizes.
+- `GetLogicalId(generation, path)` returns the generation-independent identity of a tracked entry; `TraceIdentity(generation, path, limit)` walks first parents through explicit renames and stops at creation or truncated history. Identity survives edits, moves and storage compaction, not copies. Entries written by older builds keep a path-derived seed until an identity-aware writer touches them, and a rename that no generation recorded cannot be inferred. Merge planning follows explicit moves by identity, never by a matching content hash; a move against a deletion, replacement, divergent move, policy, link or occupied path becomes a conflict with its reason instead of a guess.
+- `CommitMetadata` (`Caller`, `Message`, `Origin`, `CorrelationId`) is optional audit data in a generation manifest: `ChangeSet.Metadata`, `Workspace.Checkpoint(ct, metadata)`, `MergeRules.AuditMetadata` and the batch options attach it; lengths and characters are validated strictly and an empty record is refused. `GetCommitMetadata`, `GetCommitStatistics`, `GetCommit` and `ListCommits` read it back. Statistics are recomputed from manifests, not stored: they count entries by manifest identity, read manifests only, and report `Complete == false` with zero counts when a manifest on the chain is missing. `ListCommits` walks first logical parents newest first with bounded pages, `Resume`, filters and `IncludeUnannotated`.
+
 ### History, diagnostics and local backup
 
 `ListGenerations`, `GetFileHistory`, `GetFileContents`, `DiffLogical`, `DiffFile`, `GetFileBlame` and `RestoreFile` operate on stored generations. Blame follows a path, not inferred renames, and reports unverifiable boundaries instead of inventing origins. `RestoreFile(branch, expectedHead, path, from)` restores a tracked regular file or its absence with a strict head check. It reuses a verified immutable owner; an expired generation is not a restore source.
 
 Inspect `ListBranches()`, `ListWorkspaces()`, `InspectRetention()`, `InspectRecovery()`, `MeasurePayloads()` and `CheckIntegrity()` before maintenance. Use `CollectGarbage(new() { DryRun = true })` to preview collection. File lengths, distinct content bytes and stored owner bytes are **not** physical disk allocation on a CoW filesystem.
+
+```csharp
+var forecast = store.ForecastGarbage(new() { BudgetBytes = budget });
+Console.WriteLine($"{forecast.ReclaimableBytes} reclaimable; {forecast.ShortfallBytes} still over the target");
+foreach (var batch in forecast.PlanBatches(maxDeletes: 2_000, maxBytes: 1L << 30))
+    Console.WriteLine($"{batch.RetentionSteps} retention steps, {batch.Deletes} deletions, {batch.Bytes} bytes reclaimed");
+
+var sweep = store.CollectGarbage(new()
+{
+    BudgetBytes = budget,
+    MaxDeletes = 2_000,
+    MaxReclaimedBytes = 1L << 30,
+    TimeBudget = TimeSpan.FromSeconds(5),
+    DeferredRetire = true,
+});
+if (!sweep.Complete) Console.WriteLine($"{sweep.PendingRetentionSteps} retention steps, {sweep.PendingDeletes} deletions pending");
+```
+
+- `MaxDeletes` caps `RetentionSteps + Deleted` per call. Each closed binding removal, history cut, expiration, payload deletion or directory retirement counts as one step. `TimeBudget` and `MaxReclaimedBytes` are soft limits. Each call marks and scans the store in full, then allows at least one eligible step. A single object can exceed the byte limit. `DeferredRetire` offers directories to the resumable queue used by `DestroyDeferred` and falls back to synchronous deletion if admission fails.
+- A positive `BudgetBytes` gates the entire operation. A store already within budget reports `Complete` and leaves history and bindings intact, even with `CurrentOnly`. Check `PendingRetentionSteps`, `PendingDeletes` and `PendingBytes` for deferred work. Use a zero target for unconditional maintenance.
+- `ForecastGarbage(options)` takes the same exclusive GC lock as collection. It leaves roots and payloads unchanged. `GcForecast` reports generation sizes, eligible actions and any shortfall against the target. `PlanBatches(maxDeletes, maxBytes)` includes retention steps, but omits time limits and changes in metadata size. A later checkpoint, pin or binding change can invalidate the forecast.
 
 ```csharp
 var saved = store.BackupTo(privateBackupDirectory);
@@ -220,6 +284,13 @@ var restored = SnapshotStore.Open(newStoreDirectory);
 
 Use private, disjoint directories and restore on the same platform into a **nonexistent** destination. Backups cover reachable Store data, not uncheckpointed working edits, ACLs or alternate streams. Original working paths are not rebound: otherwise unprotected working tips become recovery pins. Release these explicitly after recovery. The exclusive export rescans referenced data; incrementality means duplicate chunks are not rewritten, not zero reread cost. `LocalBackup.List` enumerates snapshots. `LocalBackup.Collect(root, keepSnapshots)` retires every snapshot outside the explicit keep set; omitting it keeps all snapshots.
 
+```csharp
+var incremental = store.BackupTo(privateBackupDirectory, LocalBackupOptions.Incremental);
+Console.WriteLine($"{incremental.ReusedObjects} reused, {incremental.ReadObjects} read, {incremental.RejectedObjects} rejected");
+```
+
+The default export is strict: every metadata file and every planned payload is opened, hashed and chunked from its source. `LocalBackupOptions.Incremental` (`ReuseVerifiedObjects`) opts in to skipping the source read for an immutable generation owner that an earlier snapshot in the same backup root already exported at the same restore path, digest, length, timestamp and attributes. Metadata is always read and chunked. Before a receipt is reused, its recipe, every chunk, the Merkle root and the whole-file SHA-256 are verified through the chunk store; a candidate that fails is counted in `RejectedObjects` and never reused, and the export instead reads the source and fails rather than publish a snapshot that references the damaged object. Reuse trusts that generation owner payloads stay immutable while the exclusive store lease is held: a direct edit that also preserves size, timestamp and attributes is caught by the strict default export, not by reuse. Previous snapshot manifests are treated as untrusted input and fully validated. No new on-disk state is written, so `List`, `Verify`, `Restore`, `Collect` and older readers are unchanged.
+
 The standalone `ChunkStore` uses content-defined 64 KiB–1 MiB chunks, ordered Merkle roots and the SHA-256 of the original byte stream. Keep `Put` receipts durably. `CopyTo` verifies chunks, tree and full digest; use staging if partial output is unacceptable. Serialize root publication and `Collect(keep)` under your own lock. Checksums detect corruption, not malicious replacement of every root. This layer backs local backups and does not replace v2 online file owners or change ReFS block cloning.
 
 ### Optional small-file sharing in SnapshotStore
@@ -229,18 +300,76 @@ var store = SnapshotStore.Open(privateStoreDirectory, new StoreOptions
 {
     SharedSmallFileEntries = 16_384,      // default 0: disabled
     SharedSmallFileReadBytes = 4L << 20,  // per Apply; 0 keeps deduplication but disables shared reads
+    ShareWholeFiles = true,               // extend the bounded owner catalog to every file size
 });
 ```
 
 Use this for repeated content, not just short files. `Initialize` and workspace checkpoints can reuse the same immutable v2 payload for files shorter than 4096 bytes. SHA-256 owner hints are bounded per instance and per capture. The instance catalog admits new digests by evicting the oldest entry when full. A stored candidate is checked again; a missing or stale hint is a miss. Aliased live files get a second content check; newly written owners are read back as usual. Sharing replaces the speculative initial-import pipeline. For mostly unique files keep it off.
 
+`ShareWholeFiles` lifts the 4096-byte limit and also deduplicates `ChangeSet` outputs; without an explicit `SharedSmallFileEntries` budget it admits 65,536 entries per store instance and capture. A larger catalog means more verification work: a stored candidate or persisted hint is reopened and hashed in full before it is shared, and a duplicate live file is checked again. The catalog stays a hint: durable owners remain the only reference, and GC and backup follow the owners.
+
 Existing aliases work after reopen without enabling the option. GC and backup follow the actual owners, not the hints. Independent or concurrent imports may still store duplicate bytes. On Windows, a fresh apply can read a repeated physical source once under the byte budget, verify its digest and write **separate, ordinary files** with their own timestamps and attributes. No hard links, no cross-lease data cache. Entry limits do not include the working tree index; the byte budget covers cached payload bytes, not dictionary overhead. `Checkpoint.SharedFiles` counts reused payloads, not skipped hashes. `ShareSmallFiles`, `Save` and `Apply` account for verification separately when `CollectTimings` is on.
 
 `PersistSmallFileHints = true` with positive `SharedSmallFileEntries` allows reuse after reopening, including in another process. The first eligible capture reads a disposable, checksummed `locks/small-owners.bin` (at most 16 MiB). New owners trigger an atomic rewrite; budget for this I/O, particularly for small subsequent edits. Concurrent stores can overwrite one another's hints. A miss, missing file, invalid checksum or interrupted write does not change the v2 data model. Do not back up the hints. The default is off.
 
+### Independent packs, extent files and compact editing
+
+```csharp
+var packs = new SmallPackStore(privatePackDirectory, new SmallPackOptions { Compression = SmallPackCompression.Brotli });
+var receipt = packs.Build([SmallPackInput.FromBytes("notes/a.txt", "state=ready\n"u8.ToArray())])[0];
+byte[] packed = packs.Read(receipt.PackId, "notes/a.txt");
+packs.Collect([receipt.PackId]);                        // keeps only the named packs
+
+var extents = new ExtentStore(privateExtentDirectory);
+extents.Put("draft-1", input);
+extents.Fork("draft-1", "draft-2");                    // same immutable manifest, no copied chunks
+extents.ReplaceRange("draft-2", offset, removeLength, replacement);
+extents.CopyTo("draft-2", output);
+extents.Collect(["draft-1", "draft-2"]);
+
+store.Pin(basis);                                      // protect the basis from GC while editing
+var compact = store.OpenCompactWorkspace("main", basis, privateEditDirectory);
+var head = compact.Head();                              // Revision token plus changed entries
+head = compact.WriteBatch(head.Revision, [new("notes/a.txt", "state=ready\n"u8.ToArray())]);
+head = compact.Write(head.Revision, "assets/blob.bin", bigStream);
+head = compact.ReplaceRange(head.Revision, "assets/blob.bin", offset, removeLength, spliceStream);
+compact.CopyTo("assets/blob.bin", output);
+var published = compact.Publish(head.Revision);
+compact.Collect();
+// Release a pin you own with store.Unpin(basis) when the draft no longer needs it.
+```
+
+- `SmallPackStore` keeps immutable packs in a private directory: each pack is a tight concatenation of slices plus a checksummed index, both read-only once published. Entries are at most `MaxEntryBytes` (64 KiB default), identical content inside one pack shares a slice (`Slices`, `DeduplicatedBytes`), and `Build` rolls to another pack at `MaxEntries`, `MaxPackBytes` or `MaxIndexBytes`. Brotli is used only when a slice strictly shrinks; empty and one-byte entries are stored uncompressed. A read reopens the pack, checks its length and recomputes the slice SHA-256 (not a whole-pack hash), so read with limits at least as large as those that built it. The caller owns which IDs are live: `Collect(liveIds)` validates every ID before deleting anything, removes dead indexes before dead data, and leaves unknown files and links alone.
+- `ExtentStore` roots a logical file at its whole-file SHA-256 and length over an immutable manifest of content-defined extents, each a contiguous slice of one chunk recipe. Give `ExtentStore` its own private directory. `ChunkStore` and `ExtentStore` reject each other's roots because their collectors track different live objects. `Put` chunks the input once; `ReplaceRange` chunks only the new bytes and the chunks broken by the cut, reuses retained extents as slices and trims boundary extents at chunk boundaries; `Fork` names the same manifest under a second file ID, leaving the source version untouched. The whole-file digest is accumulated from the bytes actually read, and the composed content is streamed back and checked before a root becomes visible. `CopyTo` verifies every extent and the whole-file digest but can leave a verified prefix on error, so stage the output when that matters; `ReadRange` authenticates only the slices it touches and cannot confirm a whole-file digest. `Collect(liveFiles)` and its `keepManifests` overload validate every live manifest before deleting anything.
+- `store.OpenCompactWorkspace(branch, basis, directory)` is a durable, restartable edit overlay outside the v2 store, bound to one branch and one basis generation. Small batches go to packs, streamed and spliced files to extents; the draft is a checksummed pointer file with its own `Revision` compare-and-swap token. `Publish` stages the reviewed draft into one `ChangeSet` committed against the exact basis head, so a moved branch fails instead of publishing over it; the draft stays intact after success and a repeated publish cannot advance the branch again. `Collect` removes only objects unreachable from the draft and never touches v2 payloads. Operations on one draft serialize under a lock with a bounded wait. Long writes or publishes can cause concurrent calls to time out.
+- These layers hold **file content only**: no renames, deletions, links, directories or metadata overlay, and no automatic publication, source pin, background process or hidden cleanup. Nothing in the v2 store is replaced by a pointer file. The caller retains the basis generation while editing; the edit directory must be new or empty and stays private.
+
 ### Read and copy budgets
 
-`ReadIndexCacheEntries` (default 65,536, zero disables) limits the last validated snapshot by entries, including directories. `Manifest`, `OpenRead`, `VisitFiles` and full-root forks can reuse that immutable namespace. When creating sibling logical branches, keep the same `SnapshotStore` instance. While a sparse change set still shares the flat base, a sibling can reuse its validated index. A different index load, exceeding the budget or compacting the chain can evict it. Disk checksums are still verified for the storage chain, and mutable workspace indexes stay private. The limit is not a process memory ceiling. `MaxCopyWorkers` optionally caps concurrent Apply copy tasks **across operations on one store instance**; zero leaves each operation with its own parallelism. It does not cap hashing, synchronous deletion or other processes. See the [performance matrix](benchmarks/PerformanceMatrix/README.md) for the measured tradeoffs.
+`ReadIndexCacheEntries` (default 131,072, zero disables) limits the last validated snapshot by entries, including directories. `Manifest`, `OpenRead`, `VisitFiles` and forks of eligible full or incremental generations can reuse that immutable namespace. When creating sibling logical branches, keep the same `SnapshotStore` instance. While a sparse change set still shares the flat base, a sibling can reuse its validated index. A different index load, exceeding the budget or compacting the chain can evict it. Disk checksums are still verified for the storage chain, and mutable workspace indexes stay private. The limit is not a process memory ceiling. `MaxCopyWorkers` optionally caps concurrent Apply copy tasks **across operations on one store instance**; zero leaves each operation with its own parallelism. It does not cap hashing, synchronous deletion or other processes. See the [performance matrix](benchmarks/PerformanceMatrix/README.md) for the measured tradeoffs.
+
+### Page indexes, delta diffs and workspace batches
+
+```csharp
+var index = store.BuildPageIndex(head);
+var page = store.ReadDirectoryPage(head, "src", after: null, count: 256);
+Console.WriteLine($"{index.Pages} pages, {index.SharedPages} reused; next={page.NextAfter}");
+store.DropPageIndexes();
+
+var delta = store.DiffLogicalDelta(from, to);
+Console.WriteLine($"{delta.Mode}: {delta.FallbackReason}");
+
+var plan = new WorkspaceBatchPlan().WriteText("notes/status.txt", "state=pending\n");
+using var batch = store.BeginWorkspaceBatch(new WorkspaceBatchOptions
+{
+    SourceBranch = "main", BranchPrefix = "job", Count = 8, Directory = privateBatchDirectory,
+}, plan);
+var reports = await batch.RunAsync(async (item, ct) => await RunOneTask(item.Path, ct));
+```
+
+- `BuildPageIndex(generation)` writes an optional, disposable, checksummed index of a verified generation. Over a direct storage parent only the touched leaves are decoded and rewritten (`Incremental`, `SharedPages`, `RewrittenPages`); a fork identity overlay forces a full rebuild. `ReadDirectoryPage(generation, directory, after, count)` returns direct children in platform name order and takes the last returned path as the cursor. `StoreOptions.UsePageIndex` lets `Stat` and `OpenRead` consult a built index. A missing, damaged or foreign index falls back to the ordinary replay, `DropPageIndexes()` deletes only that cache, and nothing in the store depends on it.
+- `DiffLogicalDelta(from, to, options)` answers a logical diff from the storage deltas of both ends up to their common storage ancestor, resolving only the names those deltas touch. Disjoint storage chains and fork identity overlays decline the fold and run the complete comparison; `Mode`, `Fallback`, `FallbackReason`, `CommonAncestor` and the fold counters record which one answered. The changes match `DiffLogical` either way, but damage confined to an entry no folded delta names is only found by the complete comparison.
+- `BeginWorkspaceBatch(options, plan)` runs `Count` independent logical branches over one fixed source generation, phase by phase: `BranchAsync`, `PlanAsync`, `ForkAsync`, `EditAsync`, `CheckpointAsync`, `ReleaseAsync`, or `RunAsync` for the whole sequence. One validated `WorkspaceBatchPlan` is replayed into every branch, so N items pay for one plan. The batch creates one unique child directory below `Directory` plus the work directories, one branch per item, and an anchor branch that keeps the pinned source generation collectable until the batch is disposed. A phase owns every lease, so a concurrent phase or `Dispose` is refused rather than queued; a failing item never fails its neighbours, a cancelled round leaves untouched items at their stage, and `RunAsync` releases even after a failed or cancelled phase. `Count` is at most 1024, `MaxParallelism` at most 64, the width adapts per round and is reported, and `DeleteBranches` retires only batch branches still at the batch head.
 
 ### Optional workspace cleanup and reuse
 

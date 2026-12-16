@@ -5,7 +5,7 @@ public sealed partial class SnapshotStore
     // One slot per store. A reader retains the entire immutable view even if another generation replaces it.
     // A seed from Initialize can skip decoding, but still needs the first index and namespace validation.
     private readonly record struct ManifestStamp(GenerationId Id, byte[] Digest);
-    private sealed record ReadView(ManifestStamp[] Chain, Revision? Initial, ReadState? State = null);
+    private sealed record ReadView(ManifestStamp[] Chain, Revision? Tip, ReadState? State = null);
     // A transaction shares the verified flat base, never a mutable workspace. Keep a single cumulative
     // overlay across revisions. It cannot retain predecessor trees, edit buffers or an unbounded chain.
     private sealed class SnapshotItems(Dictionary<string, Item> root)
@@ -13,6 +13,7 @@ public sealed partial class SnapshotStore
         internal Dictionary<string, Item> Base { get; } = root;
         private readonly Dictionary<string, Item?> changes = new(ReFS.PathComparer);
         internal int Count { get; private set; } = root.Count;
+        internal IEnumerable<string> ChangedNames => changes.Keys;
 
         internal SnapshotItems(SnapshotItems source) : this(source.Base)
         {
@@ -83,9 +84,7 @@ public sealed partial class SnapshotStore
             cache ? chain!.ToArray() : null, tip.LogicalParents);
         if (state.Proof != null)
         {
-            // Only retain full, canonical roots. A delta may retain far more entries than its visible tree.
-            var full = tip.StorageParent == null && tip.Updates.Length == items.Count && tip.Removed.Length == 0 && tip.Fork == null;
-            readView = new(state.Proof, full ? tip : null, state);
+            readView = new(state.Proof, CacheableTip(tip, Options.ReadIndexCacheEntries), state);
         }
         return state;
     }
@@ -162,31 +161,37 @@ public sealed partial class SnapshotStore
         }
     }
 
-    // A fork needs its own mutable identity and child tables. Full roots can share just the immutable
-    // records and sorted tree. For a delta, reload the actual revision (including any parent vector).
+    // A large deletion or a parent identity vector may dwarf the resulting namespace.
+    private static Revision? CacheableTip(Revision tip, int limit) =>
+        tip.Fork == null && tip.Updates.Length <= limit - tip.Removed.Length ? tip : null;
+
+    // Materialize the validated overlay directly into private identity and child tables. A fork must
+    // never mutate the cached table or assume that its flat base includes the cumulative changes.
     private (Revision, DirectoryIndex) LoadForkIndex(GenerationId id, CancellationToken ct)
     {
-        ReadView? FindRoot()
+        ReadView? FindTip()
         {
             var view = readView;
-            return view?.Initial?.Id == id && view.State != null && Matches(view.Chain, ct) ? view : null;
+            return view?.Tip?.Id == id && view.State != null && Matches(view.Chain, ct) ? view : null;
         }
-        var root = FindRoot();
-        if (root == null)
+        var hit = FindTip();
+        if (hit == null)
         {
             lock (readLoadGate)
             {
                 ct.ThrowIfCancellationRequested();
-                root = FindRoot();
-                if (root == null)
+                hit = FindTip();
+                if (hit == null)
                 {
                     var chain = new List<ManifestStamp>();
                     var index = LoadIndex(id, requireAvailable: false, out var tip, chain);
-                    if (tip.StorageParent == null) RememberIndex(index, tip, chain, sharedWithWriter: true);
+                    if (CacheableTip(tip, Options.ReadIndexCacheEntries) != null)
+                        RememberIndex(index, tip, chain, sharedWithWriter: true);
                     return (tip, index);
                 }
             }
         }
-        return (root.Initial!, DirectoryIndex.FromSnapshot(root.State!.Items.Base, root.State.Tree, ct));
+        var state = hit.State!;
+        return (hit.Tip!, DirectoryIndex.FromSnapshot(state.Items.Count, state.Items.Values, state.Tree, ct));
     }
 }

@@ -46,7 +46,7 @@ public sealed partial class SnapshotStore
             var a = before.Items.Get(path);
             var b = after.Items.Get(path);
             if (a == null || b == null) return a == b;
-            return a.Same(b) && (a.Entry.Kind != EntryKind.Directory || a.Entry.FileId == b.Entry.FileId);
+            return a.Identity == b.Identity && a.Same(b) && (a.Entry.Kind != EntryKind.Directory || a.Entry.FileId == b.Entry.FileId);
         }
         bool BelowTree(string path)
         {

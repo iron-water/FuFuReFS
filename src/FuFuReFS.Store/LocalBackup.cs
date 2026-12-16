@@ -25,7 +25,21 @@ public sealed record LocalBackupSnapshot(
 }
 
 public sealed record LocalBackupReport(string SnapshotId, DateTime CreatedUtc, int MetadataCount, int FileCount,
-    long PayloadBytes, long NewBytes);
+    long PayloadBytes, long NewBytes)
+{
+    /// <summary>True when the caller explicitly enabled verified object reuse for this export.</summary>
+    public bool Incremental { get; init; }
+    /// <summary>Unique payload objects reused from earlier snapshots without opening or chunking their source.</summary>
+    public int ReusedObjects { get; init; }
+    /// <summary>Payload bytes of <see cref="ReusedObjects"/>; the stored objects were still verified through the chunk store.</summary>
+    public long ReusedBytes { get; init; }
+    /// <summary>Unique payload objects read from the store and chunked into the backup object store.</summary>
+    public int ReadObjects { get; init; }
+    /// <summary>Payload bytes of <see cref="ReadObjects"/>.</summary>
+    public long ReadBytes { get; init; }
+    /// <summary>Stored objects rejected by verification before the export fell back to a source read.</summary>
+    public int RejectedObjects { get; init; }
+}
 
 public sealed record LocalBackupVerification(string SnapshotId, int Objects, long Bytes);
 
@@ -37,7 +51,13 @@ public sealed record LocalBackupCollection(int KeptSnapshots, int RemovedSnapsho
 public sealed partial class SnapshotStore
 {
     /// <summary>Write an immutable, content-deduplicated local backup snapshot of this store under <paramref name="backupRoot"/>.</summary>
-    public LocalBackupReport BackupTo(string backupRoot, CancellationToken ct = default) => LocalBackup.Backup(this, backupRoot, ct);
+    public LocalBackupReport BackupTo(string backupRoot, CancellationToken ct = default) =>
+        LocalBackup.Backup(this, backupRoot, LocalBackupOptions.Strict, ct);
+
+    /// <summary>Write a local backup snapshot with explicit options. Only <see cref="LocalBackupOptions.ReuseVerifiedObjects"/>
+    /// opts in to reusing payload objects stored by earlier snapshots instead of re-reading their source.</summary>
+    public LocalBackupReport BackupTo(string backupRoot, LocalBackupOptions options, CancellationToken ct = default) =>
+        LocalBackup.Backup(this, backupRoot, options, ct);
 
     // Same selection as PlanBackup, for callers that already hold the exclusive store lease.
     // Payload digests are verified while the bytes pass through ChunkStore.Put.
@@ -83,10 +103,28 @@ public static partial class LocalBackup
     /// <summary>
     /// Export the store's required metadata, unique payloads, timestamps and attributes into
     /// <paramref name="backupRoot"/>. Existing snapshots and objects are reused and never modified.
+    /// The default export is strict and complete: every metadata file and every planned payload is
+    /// opened, hashed and chunked from its source.
     /// </summary>
-    public static LocalBackupReport Backup(SnapshotStore store, string backupRoot, CancellationToken ct = default)
+    public static LocalBackupReport Backup(SnapshotStore store, string backupRoot, CancellationToken ct = default) =>
+        Backup(store, backupRoot, LocalBackupOptions.Strict, ct);
+
+    /// <summary>
+    /// Export the store into <paramref name="backupRoot"/> with explicit options. Mutable metadata is always
+    /// read and chunked. When <see cref="LocalBackupOptions.ReuseVerifiedObjects"/> is set, a payload source
+    /// under an immutable generation owner is not opened or chunked again if an earlier snapshot in the same
+    /// backup root exported the exact restore path with the same digest, length, timestamp and attributes;
+    /// the stored recipe, chunks, Merkle root and whole-file SHA-256 are verified through the chunk store
+    /// before that receipt is reused, and an object that fails verification falls back to reading the source.
+    /// Trust boundary: reuse trusts that generation owner payload files are immutable while the exclusive
+    /// store lease is held; direct tampering with a source file that also preserves its size, timestamp and
+    /// attributes is detected only by the strict default export. See <see cref="LocalBackupOptions"/>.
+    /// </summary>
+    public static LocalBackupReport Backup(SnapshotStore store, string backupRoot, LocalBackupOptions options,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(options);
         string requested = Canonical(backupRoot);
         if (ReFS.Within(store.Root, requested) || ReFS.Within(requested, store.Root))
             throw new IOException("The store and local backup root must be disjoint.");
@@ -131,6 +169,9 @@ public static partial class LocalBackup
         }
         else throw new IOException("Local backup root contains unrecognized content: " + root);
         ReFS.NoLinks(snapshotsPath);
+        // Build the optional reuse index before taking the store lease; malformed earlier manifests fail
+        // closed instead of silently disabling reuse. Nothing is read from the store here.
+        ReuseIndex? reuse = options.ReuseVerifiedObjects ? LoadReuseIndex(root, ct) : null;
         // The exclusive store lease keeps heads, manifests, bindings and every planned payload immutable
         // for the whole export. The snapshot manifest is published only after all objects are stored.
         using var storeGuard = store.Enter(ct, exclusive: true);
@@ -150,7 +191,8 @@ public static partial class LocalBackup
             return prior;
         }
         var metadata = new List<LocalBackupEntry>(plan.Metadata.Count);
-        long newBytes = 0, payloadBytes = 0;
+        long newBytes = 0, payloadBytes = 0, reusedBytes = 0, readBytes = 0;
+        int reusedObjects = 0, readObjects = 0, rejectedObjects = 0;
         var recovery = new HashSet<GenerationId>();
         foreach (string source in plan.Metadata.OrderBy(p => p, StringComparer.Ordinal))
         {
@@ -199,24 +241,47 @@ public static partial class LocalBackup
             if (!ReFS.Within(file.Source, store.Root)) throw new InvalidDataException("Backup payload is outside the store: " + file.Source);
             var canonical = InspectSource(file.Source);
             if (canonical.Length != file.Bytes) throw new InvalidDataException("Damaged backup source: " + file.Source);
-            ChunkReceipt receipt;
-            using (var input = new FileStream(file.Source, FileMode.Open, FileAccess.Read, FileShare.Read))
-                receipt = chunks.Put(input, ct);
-            CheckReceipt(receipt);
-            if (!string.Equals(receipt.Sha256, file.Sha256, StringComparison.Ordinal) || receipt.Length != file.Bytes)
-                throw new InvalidDataException("Damaged backup source: " + file.Source);
-            newBytes = checked(newBytes + receipt.NewBytes);
-            payloadBytes = checked(payloadBytes + file.Bytes);
-            ChunkReceipt stored = CanonicalReceipt(receipt);
-            foreach (string restorePath in file.RestorePaths.OrderBy(p => p, StringComparer.Ordinal))
+            string[] restorePaths = file.RestorePaths.OrderBy(p => p, StringComparer.Ordinal).ToArray();
+            var restoreInfo = new (long Ticks, FileAttributes Attributes)[restorePaths.Length];
+            for (int i = 0; i < restorePaths.Length; i++)
             {
-                string relative = CheckManifestPath(restorePath, metadata: false);
-                if (!paths.Add(relative)) throw new InvalidDataException("Duplicate local backup path: " + relative);
-                string target = Path.Combine(store.Root, relative);
+                restorePaths[i] = CheckManifestPath(restorePaths[i], metadata: false);
+                if (!paths.Add(restorePaths[i])) throw new InvalidDataException("Duplicate local backup path: " + restorePaths[i]);
+                string target = Path.Combine(store.Root, restorePaths[i]);
                 var info = InspectSource(target);
                 if (info.Length != file.Bytes) throw new InvalidDataException("Damaged backup source: " + target);
-                files.Add(new(relative, stored, info.Ticks, info.Attributes));
+                restoreInfo[i] = (info.Ticks, info.Attributes);
             }
+            ChunkReceipt receipt = null!;
+            bool reused = false;
+            // Reuse only when this run has not already stored the digest as metadata content, so the
+            // canonical receipt of every digest inside the new snapshot stays unique.
+            if (reuse != null && !storedReceipts.ContainsKey(file.Sha256))
+            {
+                if (reuse.TrySelect(restorePaths, restoreInfo, file.Sha256, file.Bytes, chunks, ct, out var stored, out bool rejected))
+                {
+                    receipt = stored;
+                    reused = true;
+                    reusedObjects++;
+                    reusedBytes = checked(reusedBytes + file.Bytes);
+                }
+                else if (rejected) rejectedObjects++;
+            }
+            if (!reused)
+            {
+                using (var input = new FileStream(file.Source, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    receipt = chunks.Put(input, ct);
+                CheckReceipt(receipt);
+                if (!string.Equals(receipt.Sha256, file.Sha256, StringComparison.Ordinal) || receipt.Length != file.Bytes)
+                    throw new InvalidDataException("Damaged backup source: " + file.Source);
+                newBytes = checked(newBytes + receipt.NewBytes);
+                readObjects++;
+                readBytes = checked(readBytes + file.Bytes);
+            }
+            payloadBytes = checked(payloadBytes + file.Bytes);
+            ChunkReceipt storedReceipt = CanonicalReceipt(receipt);
+            for (int i = 0; i < restorePaths.Length; i++)
+                files.Add(new(restorePaths[i], storedReceipt, restoreInfo[i].Ticks, restoreInfo[i].Attributes));
         }
         metadata.Sort((left, right) => StringComparer.Ordinal.Compare(left.Path, right.Path));
         files.Sort((left, right) => StringComparer.Ordinal.Compare(left.Path, right.Path));
@@ -230,7 +295,15 @@ public static partial class LocalBackup
             if (stream.Position > MaxManifestBytes) throw new NotSupportedException("Local backup manifest too large.");
             ct.ThrowIfCancellationRequested();
         }, overwrite: false);
-        return new(id, createdUtc, metadata.Count, files.Count, payloadBytes, newBytes);
+        return new(id, createdUtc, metadata.Count, files.Count, payloadBytes, newBytes)
+        {
+            Incremental = reuse != null,
+            ReusedObjects = reusedObjects,
+            ReusedBytes = reusedBytes,
+            ReadObjects = readObjects,
+            ReadBytes = readBytes,
+            RejectedObjects = rejectedObjects
+        };
     }
 
     /// <summary>Return all published snapshots under a backup root, newest first.</summary>

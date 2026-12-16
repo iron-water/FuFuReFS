@@ -162,7 +162,7 @@ public sealed partial class SnapshotStore
     internal Dictionary<string, string> ReserveCopies(IEnumerable<Item> files, uint cluster, CancellationToken ct)
     {
         var sources = new Dictionary<string, string>(ReFS.PathComparer);
-        if (cluster == 0) return sources;
+        if (cluster == 0 || !OperatingSystem.IsWindows()) return sources;
         long threshold = Math.Max((long)cluster, Options.CloneOptions.SmallFileBytes);
         foreach (var group in files.Where(i => i.Owner.HasValue && i.Entry.Length >= threshold).GroupBy(i => i.Owner!.Value))
         {
@@ -273,7 +273,7 @@ public sealed partial class SnapshotStore
                     }
                     tracking?.Copied(i.Path, worker.Copier.DestinationId, worker.Copier.SourceReadOnly);
                     worker.Meter?.Copied(start, report);
-                    if (report.ClonedBytes >= 8L * 1024 * 1024 && TryReserveRead(ref readAhead, i.Entry.Length))
+                    if (OperatingSystem.IsWindows() && report.ClonedBytes >= 8L * 1024 * 1024 && TryReserveRead(ref readAhead, i.Entry.Length))
                     {
                         // Read the newly created file, not its immutable source. Finish before handing it out.
                         worker.Copier.ReadAhead(file, i.Entry.Length, ct);
@@ -374,7 +374,7 @@ public sealed partial class Workspace : IDisposable, IAsyncDisposable
         binding = next;
         if (revision?.Id != current) { index = null; revision = null; }
     }
-    internal CaptureResult Capture(CancellationToken ct, GenerationId? mergedParent = null)
+    internal CaptureResult Capture(CancellationToken ct, GenerationId? mergedParent = null, CommitMetadata? metadata = null)
     {
         CheckOpen(ct);
         EnsureIndex();
@@ -382,7 +382,7 @@ public sealed partial class Workspace : IDisposable, IAsyncDisposable
         index = null; // Do not retain mutations of an unpublished index after cancellation or failure.
         if (recycleProof is { InheritsIdentities: true } proof && ReferenceEquals(old, proof.Index) &&
             revision!.Id == proof.Basis.Id) old.PendingIds = null;
-        var result = Store.Capture(Root, revision!, old, ct, mergedParent);
+        var result = Store.Capture(Root, revision!, old, ct, mergedParent, metadata);
         ct.ThrowIfCancellationRequested();
         var from = revision!.Fork?.Cursor ?? revision.Cursor;
         Advance(result.Report.Id);
@@ -409,13 +409,13 @@ public sealed partial class Workspace : IDisposable, IAsyncDisposable
             return Store.Inspect(Root, revision!, index!, ct);
         }
     }
-    public Checkpoint Checkpoint(CancellationToken ct = default)
+    public Checkpoint Checkpoint(CancellationToken ct = default, CommitMetadata? metadata = null)
     {
         lock (Gate)
         {
             CheckOpen(ct);
             using var access = Store.Enter(ct);
-            return Capture(ct).Report;
+            return Capture(ct, null, metadata).Report;
         }
     }
     public Checkpoint Restore(GenerationId id, CancellationToken ct = default)

@@ -17,8 +17,13 @@ public sealed partial class ChunkStore
     private readonly string root;
     private static readonly ulong[] Gear = MakeGear();
 
-    public ChunkStore(string root)
+    public ChunkStore(string root) : this(root, extentRoots: false) { }
+
+    // The two collectors have disjoint root sets. Claim the role under the same gate as
+    // initialization, before creating any payload directories, even on concurrent first open.
+    internal ChunkStore(string root, bool extentRoots)
     {
+        string expected = extentRoots ? "FuFuReFS.ExtentChunks/1" : Format;
         this.root = ReFS.PrivateDirectory(root);
         using var gate = Lock(default);
         string format = Path.Combine(this.root, "format");
@@ -26,9 +31,9 @@ public sealed partial class ChunkStore
         {
             if (Directory.EnumerateFileSystemEntries(this.root).Any(p => Path.GetFileName(p) != ".chunks.lock"))
                 throw new IOException("Chunk store requires a private empty directory.");
-            SnapshotStore.Write(format, Format, false);
+            SnapshotStore.Write(format, expected, false);
         }
-        if (SnapshotStore.Read<string>(format) != Format) throw new InvalidDataException("Incompatible chunk format.");
+        if (SnapshotStore.Read<string>(format) != expected) throw new InvalidDataException("Incompatible chunk format or root type.");
         ReFS.PrivateDirectory(Path.Combine(this.root, "chunks"));
         ReFS.PrivateDirectory(Path.Combine(this.root, "recipes"));
     }
@@ -56,6 +61,14 @@ public sealed partial class ChunkStore
     {
         ArgumentNullException.ThrowIfNull(input);
         using var gate = Lock(ct);
+        return PutLocked(input, ct);
+    }
+
+    /// <summary>The contract of Put for a caller that already holds the store gate, so one locked step can
+    /// publish several recipes and its own roots atomically.</summary>
+    internal ChunkReceipt PutLocked(Stream input, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(input);
         using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using var recipeHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var merkle = new Merkle();
@@ -263,36 +276,6 @@ public sealed partial class ChunkStore
             Replay(receipt, Stream.Null, chunks, ct);
             recipes.Add(receipt.Sha256);
         }
-        var retired = Sweep("recipes", recipes);
-        var removed = Sweep("chunks", chunks);
-        foreach (string temp in Directory.EnumerateFiles(root, ".recipe-*.tmp"))
-            if (Guid.TryParseExact(Path.GetFileName(temp)[8..^4], "N", out _)) { ReFS.NoLinks(temp); File.Delete(temp); }
-        return new(retired.Count, removed.Count, removed.Bytes);
-
-        (int Count, long Bytes) Sweep(string area, HashSet<string> live)
-        {
-            int count = 0;
-            long bytes = 0;
-            string folder = Path.Combine(root, area);
-            ReFS.NoLinks(folder);
-            foreach (string shard in Directory.EnumerateDirectories(folder))
-            {
-                ct.ThrowIfCancellationRequested();
-                ReFS.NoLinks(shard);
-                string prefix = Path.GetFileName(shard);
-                if (prefix.Length != 2) continue;
-                foreach (string path in Directory.EnumerateFiles(shard))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    string name = Path.GetFileName(path);
-                    if (!ReFS.IsDigest(name) || !name.StartsWith(prefix, StringComparison.Ordinal) || live.Contains(name)) continue;
-                    ReFS.NoLinks(path);
-                    bytes = checked(bytes + new FileInfo(path).Length);
-                    File.Delete(path);
-                    count++;
-                }
-            }
-            return (count, bytes);
-        }
+        return SweepLocked(recipes, chunks, ct);
     }
 }

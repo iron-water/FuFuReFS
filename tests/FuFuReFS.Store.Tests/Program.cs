@@ -10,6 +10,18 @@ string parent = args switch
 string root = Directory.CreateDirectory(Path.Combine(parent, "ff-history-" + Guid.NewGuid().ToString("N"))).FullName;
 try
 {
+    EngineChecks.Run(Path.Combine(root, "engine"));
+    MergePolicyChecks.Run(Path.Combine(root, "policy-merge"));
+    MergeSessionChecks.Run(Path.Combine(root, "merge-session"));
+    UnifiedPatchChecks.Run(Path.Combine(root, "patch"), args.Length > 0);
+    CommitMetadataChecks.Run(Path.Combine(root, "metadata"));
+    DeltaCompareChecks.Run(Path.Combine(root, "compare"));
+    WorkspaceBatchChecks.Run(Path.Combine(root, "batch"));
+    await WarmReuseChecks.Run(Path.Combine(root, "warm-reuse"), args.Length > 0);
+    BackupReuseChecks.Run(Path.Combine(root, "backup-reuse"));
+    await BudgetChecks.Run(Path.Combine(root, "budget"), args.Length > 0);
+    SmallPackChecks.Run(Path.Combine(root, "pack"));
+    ExtentChecks.Run(Path.Combine(root, "extents"));
     WorkspaceAccessChecks.Run(Path.Combine(root, "access"));
     WorkspaceQueryChecks.Run(Path.Combine(root, "queries"));
     ConcurrentChangeChecks.Run(Path.Combine(root, "concurrent"));

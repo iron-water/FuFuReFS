@@ -50,7 +50,8 @@ public sealed partial class LogicalWorkspace : IDisposable
     public Stream OpenRead(string path) { Check(); return store.OpenRead(Head, path); }
     public ChangeSet BeginChanges() { Check(); return new(store, Branch, Head, this); }
 
-    internal PublishResult Commit(GenerationId expected, List<ChangeSet.Operation> changes, CancellationToken ct, bool guarded)
+    internal PublishResult Commit(GenerationId expected, List<ChangeSet.Operation> changes, CancellationToken ct, bool guarded,
+        CommitMetadata? metadata = null)
     {
         Check();
         ct.ThrowIfCancellationRequested();
@@ -58,7 +59,7 @@ public sealed partial class LogicalWorkspace : IDisposable
         busy = true;
         try
         {
-            var result = store.CommitChanges(Branch, expected, changes, ct, guarded);
+            var result = store.CommitChanges(Branch, expected, changes, ct, guarded, metadata);
             if (result.Published) Head = result.Head;
             return result;
         }

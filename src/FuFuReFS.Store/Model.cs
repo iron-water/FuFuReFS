@@ -36,10 +36,16 @@ public sealed record StoreOptions
     /// <summary>Collect per-instance phase totals for SnapshotStore.TakeTimings. Off by default.</summary>
     public bool CollectTimings { get; init; }
     /// <summary>Maximum entries in the validated snapshot retained for reads, manifests and full-root forks. Zero disables reuse.</summary>
-    public int ReadIndexCacheEntries { get; init; } = 65_536;
+    public int ReadIndexCacheEntries { get; init; } = 131_072;
     /// <summary>Opt in to deduplicating new payloads smaller than 4096 bytes. Bounds SHA-256 owner
     /// hints per store instance and per capture. Zero (default) uses the ordinary import pipeline.</summary>
     public int SharedSmallFileEntries { get; init; }
+    /// <summary>Extend the bounded owner catalog to all file sizes, including ChangeSet outputs.
+    /// When no explicit entry budget is set, use 65,536 entries. May require additional verified reads.</summary>
+    public bool ShareWholeFiles { get; init; }
+    /// <summary>Consult explicitly built, verified page indexes for Stat and OpenRead.</summary>
+    public bool UsePageIndex { get; init; }
+    internal int OwnerCapacity => ShareWholeFiles && SharedSmallFileEntries == 0 ? 65_536 : SharedSmallFileEntries;
     /// <summary>Persist a bounded, disposable catalog for the next store instance. Requires a positive
     /// SharedSmallFileEntries. Every selected payload is reopened and verified before sharing.</summary>
     public bool PersistSmallFileHints { get; init; }
@@ -73,6 +79,10 @@ public sealed record PublishResult(bool Published, GenerationId Head, MergePlan?
 public sealed record RefreshReport(GenerationId Previous, GenerationId Current, int Updated, IReadOnlyList<string> Conflicts);
 internal sealed record Item(TreeEntry Entry, GenerationId? Owner, FileAttributes Attributes, EntryPolicy Policy)
 {
+    // Independent of a physical file ID, path or payload owner. Absent on older v2 manifests.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid LogicalId { get; init; }
+    internal Guid Identity => LogicalId != Guid.Empty ? LogicalId : new Guid(SHA256.HashData(Encoding.UTF8.GetBytes("legacy-v2\0" + Path)).AsSpan(0, 16));
     internal string Path => Entry.RelativePath;
     // A namespace move can reuse the immutable bytes under their original owner-relative name.
     public string? OwnerPath { get; init; }
@@ -89,9 +99,17 @@ internal sealed record Revision(GenerationId Id, GenerationId? StorageParent, in
     // Old v2 readers cannot replay an identity overlay. Leave their RootId and Cursor null until compaction.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ForkTracking? Fork { get; init; }
+    // Optional audit metadata. Older v2 readers ignore a member they do not know and manifests written
+    // without it read back as null, so adding it does not change the format or the bytes of older manifests.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CommitMetadata? Commit { get; init; }
 }
 public sealed record RevisionInfo(GenerationId Id, GenerationId? StorageParent, int Depth,
-    IReadOnlyList<GenerationId> LogicalParents, DateTime CreatedUtc, bool HistoryTruncated, bool DataReclaimed);
+    IReadOnlyList<GenerationId> LogicalParents, DateTime CreatedUtc, bool HistoryTruncated, bool DataReclaimed)
+{
+    /// <summary>Audit metadata recorded in the generation manifest, or null when it recorded none.</summary>
+    public CommitMetadata? Commit { get; init; }
+}
 internal sealed record Binding(string Root, bool Owned, GenerationId Base, GenerationId Current, Guid? Identity, bool Incomplete = false)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

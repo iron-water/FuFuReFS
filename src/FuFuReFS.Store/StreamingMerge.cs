@@ -49,7 +49,7 @@ public sealed partial class SnapshotStore
         for (int i = 0; i < plan.Entries.Count; i++)
         {
             var entry = plan.Entries[i];
-            if (entry.Strategy != MergeStrategy.ContentMerge) continue;
+            if (entry.Strategy != MergeStrategy.ContentMerge || rules.Decision(entry.RelativePath)?.Content != null) continue;
             ct.ThrowIfCancellationRequested();
             string? detail = null;
             var path = entry.RelativePath;
@@ -96,12 +96,17 @@ public sealed partial class SnapshotStore
                 string path = e.RelativePath;
                 string destination = Path.Combine(stage, "files", ReFS.CheckedRelative(path));
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                if (e.Base != null) VerifyOwner(original.Items[path], null, ct);
-                VerifyOwner(ours.Items[path], null, ct);
-                VerifyOwner(theirs.Items[path], null, ct);
-                using var baseInput = e.Base == null ? null : ReadContent(original.Items[path]);
-                using var left = ReadContent(ours.Items[path]);
-                using var right = ReadContent(theirs.Items[path]);
+                var decisionBytes = rules.Decision(path);
+                var bytes = decisionBytes?.Content;
+                if (bytes == null)
+                {
+                    if (e.Base != null) VerifyOwner(original.Items[path], null, ct);
+                    VerifyOwner(ours.Items[path], null, ct);
+                    VerifyOwner(theirs.Items[path], null, ct);
+                }
+                using var baseInput = e.Base == null || bytes != null ? null : ReadContent(original.Items[path]);
+                using var left = bytes == null ? ReadContent(ours.Items[path]) : null;
+                using var right = bytes == null ? ReadContent(theirs.Items[path]) : null;
                 long limit = Math.Min(rules.MaxContentBytes, Options.MaxLogicalBytes - merged.Bytes);
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 MergeOutput decision;
@@ -109,7 +114,11 @@ public sealed partial class SnapshotStore
                 using (var file = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     using var output = new MergeSink(file, hash, limit, ct);
-                    try { decision = rules.MergeContent(new(path, baseInput, left, right, output, ct)); }
+                    try
+                    {
+                        if (bytes != null) { output.Write(bytes); decision = MergeOutput.Written; }
+                        else decision = rules.MergeContent(new(path, baseInput, left!, right!, output, ct));
+                    }
                     catch (MergeLimitException) { decision = MergeOutput.Conflict; }
                     ct.ThrowIfCancellationRequested();
                     if (output.Exceeded)
@@ -129,17 +138,25 @@ public sealed partial class SnapshotStore
                 if (merged.FileCount >= Options.MaxFiles) throw new NotSupportedException("Merged tree exceeds file count limit.");
                 if (decision != MergeOutput.Written) throw new InvalidDataException("Unknown content merge decision.");
                 string digest = Convert.ToHexString(hash.GetHashAndReset());
+                if (bytes != null && (bytes.LongLength != decisionBytes!.Length || digest != decisionBytes.Sha256))
+                    throw new InvalidDataException("Damaged explicit merge resolution: " + path);
                 if (ReFS.HashFile(destination, ct) != digest) throw new InvalidDataException("Staged merge mismatch: " + path);
                 var info = new FileInfo(destination);
-                var template = ours.Items[path];
+                var template = ours.Items.GetValueOrDefault(path) is { Entry.Kind: EntryKind.File } mine ? mine :
+                    theirs.Items.GetValueOrDefault(path) is { Entry.Kind: EntryKind.File } other ? other :
+                    new Item(new TreeEntry(path, EntryKind.File), id, FileAttributes.Normal, EntryPolicy.Track) { LogicalId = Guid.NewGuid() };
                 var stored = template.Entry with { RelativePath = path, FileId = null, Length = info.Length,
                     LastWriteUtcTicks = info.LastWriteTimeUtc.Ticks, Sha256 = digest };
                 File.SetAttributes(destination, info.Attributes | FileAttributes.ReadOnly);
                 merged.Set(path, template with { Entry = stored, Owner = id, OwnerPath = null });
             }
+            var identities = new HashSet<Guid>();
+            foreach (var item in merged.Items.Values)
+                if (!identities.Add(item.Identity)) throw new InvalidDataException("Duplicate merged identity: " + item.Path);
             _ = merged.Tree();
             return new Revision(id, null, 0, null, null, Options.PolicyVersion,
-                merged.Items.Values.OrderBy(i => i.Path, StringComparer.Ordinal).ToArray(), [], [oursId, theirsId], DateTime.UtcNow);
+                merged.Items.Values.OrderBy(i => i.Path, StringComparer.Ordinal).ToArray(), [], [oursId, theirsId], DateTime.UtcNow)
+                { Commit = rules.AuditMetadata };
         }, ct);
         return rejected;
     }

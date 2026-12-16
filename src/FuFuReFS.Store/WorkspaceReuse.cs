@@ -76,12 +76,12 @@ public sealed partial class WarmPool
         proof.Rewind(ct);
         using var access = store.Enter(ct);
         var head = store.Head(branch);
-        if (!store.ReconcileRecycled(path, proof, head, options.AdvanceRatio, idle: false, ct, out work)) return null;
-        return new WarmEntry(path, head, proof.Index, null, proof);
+        if (!store.ReconcileRecycled(path, proof, head, options.AdvanceRatio, options.RepairByteRatio, idle: false, ct, out work)) return null;
+        return new WarmEntry(path, head, proof.Index, null, proof, NextEpoch());
     }
 }
 
-internal readonly record struct RecycleWork(int Repaired, int Removed, int Retained, int Scanned);
+internal readonly record struct RecycleWork(int Repaired, int Removed, int Retained, int Scanned, int Incremental = 0);
 
 public sealed partial class Workspace
 {

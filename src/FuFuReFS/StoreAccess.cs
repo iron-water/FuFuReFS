@@ -16,7 +16,8 @@ public static partial class ReFS
     }
 
     // Store validates source paths per file and prepares private staging parents before dispatch.
-    // Select the volume pair once per operation and reuse each worker's copy buffer.
+    // Select the volume pair once per operation and reuse each worker's copy buffer. The store's
+    // ranged edits and rotation have separate Windows-only guards; whole files can clone on Unix.
     internal static uint ClusterForTree(string source, string destination, CloneMode mode) =>
         Cluster(source, Path.Combine(destination, "entry"), mode);
 
@@ -28,11 +29,13 @@ public static partial class ReFS
         internal CloneReport Copy(string source, string destination, TreeEntry entry, FileAttributes attributes, CancellationToken ct,
             bool trackIdentity = false, FileAttributes? restore = null)
         {
+            if (!OperatingSystem.IsWindows() && cluster == 0 && options.Mode == CloneMode.RequireBlockClone)
+                throw new NotSupportedException("Native block cloning is unavailable for this tree copy.");
             var timestamp = new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc);
             var report = OperatingSystem.IsWindows()
                 ? CopyFileWindows(Native.LongPath(source), Native.LongPath(destination), entry.Length, timestamp.ToFileTimeUtc(),
                     attributes.HasFlag(FileAttributes.SparseFile), cluster, options, ref buffer, false, null, ct, trackIdentity ? this : null, restore)
-                : CopyFilePortable(source, destination, timestamp, options, buffer ??= RentPortableBuffer(options), null, ct);
+                : CopyFilePortable(source, destination, timestamp, options, buffer ??= RentPortableBuffer(options), null, ct, cluster);
             if (report.CopiedBytes + report.ClonedBytes != entry.Length) throw new IOException("Unexpected snapshot length: " + entry.RelativePath);
             return report;
         }

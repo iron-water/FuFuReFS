@@ -19,7 +19,7 @@ public sealed partial class SnapshotStore
 
     private MergePlan Plan(GenerationId baseline, DirectoryIndex original, DirectoryIndex ours, DirectoryIndex theirs, MergeRules rules, CancellationToken ct = default)
     {
-        var plan = MergePlanner.Plan(Tracked(original), Tracked(ours), Tracked(theirs), rules);
+        var plan = PlanNames(original, ours, theirs, rules, ct);
         return GuardMerge(plan, rules, original, ours, theirs, File.Exists(ExpiredPath(baseline)), ct);
     }
 

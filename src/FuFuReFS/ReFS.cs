@@ -48,7 +48,7 @@ public static partial class ReFS
                 if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
             }
         }
-        var portable = CopyFilePortable(src, dest, new FileInfo(src).LastWriteTimeUtc, o, null, meter, cancellationToken);
+        var portable = CopyFilePortable(src, dest, new FileInfo(src).LastWriteTimeUtc, o, null, meter, cancellationToken, cluster);
         return portable with { Timings = meter?.Finish() };
     }
 
@@ -548,7 +548,7 @@ public static partial class ReFS
         var report = OperatingSystem.IsWindows()
             ? CopyFileWindows(meta.SourcePath, meta.DestPath, meta.Length, meta.FileTimeUtc, meta.IsSparse, cluster, o, ref buffer, verifyExactSize: false, local.Clock, ct)
             : CopyFilePortable(meta.SourcePath, meta.DestPath, meta.LastWriteUtc, o,
-                buffer ??= RentPortableBuffer(o), local.Clock, ct);
+                buffer ??= RentPortableBuffer(o), local.Clock, ct, cluster);
         local.Add(report);
     }
 
@@ -734,6 +734,14 @@ public static partial class ReFS
         ArrayPool<byte>.Shared.Rent(Math.Min(InitialWorkerBufferBytes, options.CopyBufferBytes));
 
     private static CloneReport CopyFilePortable(string src, string dest, DateTime lastWriteUtc,
+        CloneOptions options, byte[]? workerBuffer, Meter? meter, CancellationToken ct, uint cluster = 0)
+    {
+        if (cluster > 0 && options.Mode != CloneMode.PhysicalCopy && (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()))
+            return CopyFileUnix(src, dest, lastWriteUtc, options, cluster, workerBuffer, meter, ct);
+        return CopyFilePhysicalPortable(src, dest, lastWriteUtc, options, workerBuffer, meter, ct);
+    }
+
+    private static CloneReport CopyFilePhysicalPortable(string src, string dest, DateTime lastWriteUtc,
         CloneOptions options, byte[]? workerBuffer, Meter? meter, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -747,28 +755,32 @@ public static partial class ReFS
                 long size = RandomAccess.GetLength(input);
                 if (size > 0)
                 {
-                    using var copy = meter?.Time(Phase.PhysicalCopy);
-                    byte[]? rented = null;
-                    var buffer = workerBuffer ?? (rented = ArrayPool<byte>.Shared.Rent((int)Math.Min(options.CopyBufferBytes, size)));
-                    // ArrayPool may return a larger bucket than requested. Honor the configured transfer size.
-                    int chunk = Math.Min(buffer.Length, options.CopyBufferBytes);
-                    try
+                    using (meter?.Time(Phase.PhysicalCopy))
                     {
-                        long offset = 0;
-                        while (offset < size)
+                        byte[]? rented = null;
+                        var buffer = workerBuffer ?? (rented = ArrayPool<byte>.Shared.Rent((int)Math.Min(options.CopyBufferBytes, size)));
+                        // ArrayPool may return a larger bucket than requested. Honor the configured transfer size.
+                        int chunk = Math.Min(buffer.Length, options.CopyBufferBytes);
+                        try
                         {
-                            ct.ThrowIfCancellationRequested();
-                            int count = RandomAccess.Read(input, buffer.AsSpan(0, (int)Math.Min(chunk, size - offset)), offset);
-                            if (count == 0) throw new EndOfStreamException("The source file changed while it was being copied.");
-                            RandomAccess.Write(output, buffer.AsSpan(0, count), offset);
-                            offset += count;
+                            long offset = 0;
+                            while (offset < size)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                int count = RandomAccess.Read(input, buffer.AsSpan(0, (int)Math.Min(chunk, size - offset)), offset);
+                                if (count == 0) throw new EndOfStreamException("The source file changed while it was being copied.");
+                                RandomAccess.Write(output, buffer.AsSpan(0, count), offset);
+                                offset += count;
+                            }
                         }
+                        finally { if (rented is not null) ArrayPool<byte>.Shared.Return(rented); }
                     }
-                    finally { if (rented is not null) ArrayPool<byte>.Shared.Return(rented); }
                 }
-                if (options.PreserveTimestamps)
-                    using (meter?.Time(Phase.Timestamps)) File.SetLastWriteTimeUtc(output, lastWriteUtc);
-                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(dest, File.GetUnixFileMode(src));
+                using (meter?.Time(Phase.Timestamps))
+                {
+                    if (options.PreserveTimestamps) File.SetLastWriteTimeUtc(output, lastWriteUtc);
+                    if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(output, File.GetUnixFileMode(input));
+                }
                 return new(1, 0, 0, 0, size, 0);
             }
         }
@@ -807,12 +819,17 @@ public static partial class ReFS
     {
         if (mode == CloneMode.PhysicalCopy) return 0;
         var from = Probe(src);
+        string? destinationReason = null;
         if (from.SupportsBlockCloning)
         {
             var to = Probe(Path.GetDirectoryName(dest)!);
+            destinationReason = to.UnavailableReason;
             if (to.SupportsBlockCloning && from.VolumeId is not null && StringComparer.OrdinalIgnoreCase.Equals(from.VolumeId, to.VolumeId)) return from.ClusterBytes;
         }
-        if (mode == CloneMode.RequireBlockClone) throw new NotSupportedException(from.UnavailableReason ?? "Source and destination must be on the same block-clone-capable ReFS volume.");
+        if (mode == CloneMode.RequireBlockClone)
+            throw new NotSupportedException(from.UnavailableReason ?? destinationReason ??
+                (OperatingSystem.IsWindows() ? "Source and destination must be on the same block-clone-capable ReFS volume."
+                    : "Source and destination must be on the same block-clone-capable filesystem."));
         return 0;
     }
 

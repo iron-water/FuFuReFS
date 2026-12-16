@@ -18,16 +18,16 @@ public sealed partial class SnapshotStore
     // Select physical owners before mutating the index or publishing the manifest. The caller holds
     // Enter() across validation and publication. A fresh owner goes through normal staging/readback;
     // duplicate live paths get a second guarded identity + content check instead of another write.
-    private int ShareSmallFiles(string root, GenerationId id, List<Item> updates, CancellationToken ct)
+    private int ShareSmallFiles(string root, GenerationId id, List<Item> updates, CancellationToken ct, bool staged = false)
     {
         using var meter = Measure(StorePhase.ShareSmallFiles);
-        int limit = Options.SharedSmallFileEntries;
+        int limit = Options.OwnerCapacity;
         var choices = new Dictionary<string, Choice>(StringComparer.Ordinal);
         foreach (var item in updates)
         {
             ct.ThrowIfCancellationRequested();
             if (choices.Count == limit) break;
-            if (item.Owner != id || item.Entry.Length is < 0 or >= SmallOwnerLimit) continue;
+            if (item.Owner != id || item.Entry.Length < 0 || !Options.ShareWholeFiles && item.Entry.Length >= SmallOwnerLimit) continue;
             string hash = item.Entry.Sha256!;
             if (!choices.ContainsKey(hash)) choices.Add(hash, new(item));
         }
@@ -59,7 +59,7 @@ public sealed partial class SnapshotStore
         {
             ct.ThrowIfCancellationRequested();
             var item = updates[i];
-            if (item.Owner != id || item.Entry.Length is < 0 or >= SmallOwnerLimit ||
+            if (item.Owner != id || item.Entry.Length < 0 || !Options.ShareWholeFiles && item.Entry.Length >= SmallOwnerLimit ||
                 !choices.TryGetValue(item.Entry.Sha256!, out var choice)) continue;
             var source = choice.Source;
             if (ReferenceEquals(source, item) || source.Entry.Length != item.Entry.Length) continue;
@@ -69,7 +69,15 @@ public sealed partial class SnapshotStore
         CheckBatch(aliases.Count, i =>
         {
             var item = aliases[i];
-            if (!ValidSmall(Path.Combine(root, ReFS.CheckedRelative(item.Path)), item, stored: false))
+            if (staged)
+            {
+                // WriteRecipe has already flushed and hashed the real staging file. Only remove
+                // aliases after their canonical replacement has itself been verified.
+                string path = Path.Combine(root, ReFS.CheckedRelative(item.Path));
+                File.SetAttributes(path, FileAttributes.Normal);
+                File.Delete(path);
+            }
+            else if (!ValidSmall(Path.Combine(root, ReFS.CheckedRelative(item.Path)), item, stored: false))
                 throw new IOException("Duplicate file changed during checkpoint: " + item.Path);
         });
         return aliases.Count;
@@ -92,7 +100,14 @@ public sealed partial class SnapshotStore
                 using var handle = Native.OpenStoreFile(Native.LongPath(path), false, out var flags);
                 if (Native.TryFileIdentity(handle) is not Guid actual || actual == Guid.Empty ||
                     (stored ? !flags.HasFlag(FileAttributes.ReadOnly) : actual != item.Entry.FileId)) return false;
-                digest = ReFS.HashSmallPayload(handle, (int)item.Entry.Length, ct);
+                if (Native.GetFileSize(handle) != item.Entry.Length) return false;
+                if (item.Entry.Length < SmallOwnerLimit) digest = ReFS.HashSmallPayload(handle, (int)item.Entry.Length, ct);
+                else
+                {
+                    using var input = new FileStream(handle, FileAccess.Read, 1);
+                    digest = ReFS.HashFile(input, ct, out long length);
+                    if (length != item.Entry.Length) return false;
+                }
             }
             else
             {
@@ -110,7 +125,7 @@ public sealed partial class SnapshotStore
     {
         if (!smallOwners.ContainsKey(hash))
         {
-            if (smallOwners.Count == Options.SharedSmallFileEntries) smallOwners.Remove(smallOrder.Dequeue());
+            if (smallOwners.Count == Options.OwnerCapacity) smallOwners.Remove(smallOrder.Dequeue());
             smallOrder.Enqueue(hash);
         }
         smallOwners[hash] = owner;
@@ -123,7 +138,7 @@ public sealed partial class SnapshotStore
             bool changed = false;
             foreach (var item in updates)
             {
-                if (item.Owner != id || item.OwnerPath != null || item.Entry.Length is < 0 or >= SmallOwnerLimit) continue;
+                if (item.Owner != id || item.OwnerPath != null || item.Entry.Length < 0 || !Options.ShareWholeFiles && item.Entry.Length >= SmallOwnerLimit) continue;
                 AdmitSmall(item.Entry.Sha256!, new(id, item.Path));
                 changed = true;
             }

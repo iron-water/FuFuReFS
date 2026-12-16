@@ -7,6 +7,8 @@ var refs = args switch { [] => null, ["--refs", var p] => p, ["--refs", var p, "
 var tmp = NewFixture(Path.GetTempPath());
 try
 {
+    UnixCloneChecks.Run(tmp.CreateSubdirectory("unix-clone"));
+    FidelityChecks.Run(tmp.CreateSubdirectory("fidelity"));
     Portable(tmp);
     FeatureChecks.Basics(tmp.CreateSubdirectory("features"));
     FeatureChecks.Manifest(tmp.CreateSubdirectory("manifest"));
@@ -21,6 +23,7 @@ try
         var real = NewFixture(refs);
         try
         {
+            FidelityChecks.Run(real.CreateSubdirectory("fidelity"));
             NativeClones(real, tmp, caps, args.Contains("--quota"));
             FeatureChecks.Tracked(real.CreateSubdirectory("mirror"), true);
             FeatureChecks.Storage(real.CreateSubdirectory("storage"));

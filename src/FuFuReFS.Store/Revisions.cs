@@ -16,10 +16,10 @@ internal sealed class DirectoryIndex(int capacity = 0)
     // A private workspace has rebound these IDs, but no generation contains the vector yet.
     internal byte[]? PendingIds { get; set; }
 
-    internal static DirectoryIndex FromSnapshot(IReadOnlyDictionary<string, Item> items, TreeManifest validated, CancellationToken ct)
+    internal static DirectoryIndex FromSnapshot(int count, IEnumerable<Item> items, TreeManifest validated, CancellationToken ct)
     {
-        var result = new DirectoryIndex(items.Count);
-        foreach (var item in items.Values)
+        var result = new DirectoryIndex(count);
+        foreach (var item in items)
         {
             ct.ThrowIfCancellationRequested();
             result.Set(item.Path, item);
@@ -139,8 +139,8 @@ public sealed partial class SnapshotStore
         // Use one snapshot of the cache so a concurrent replacement cannot mix a revision and a digest.
         var seed = upgrading ? null : readView;
         Revision? r;
-        if (seed?.Initial is { } initial && initial.Id == id && digest.AsSpan().SequenceEqual(seed.Chain[0].Digest))
-            r = initial;
+        if (seed?.Tip is { } cached && cached.Id == id && digest.AsSpan().SequenceEqual(seed.Chain[0].Digest))
+            r = cached;
         else
         {
             stream.Position = 38;
@@ -160,6 +160,9 @@ public sealed partial class SnapshotStore
             (r.HistoryTruncated && r.LogicalParents.Length != 0))
             throw new InvalidDataException("Invalid generation chain.");
         foreach (var parent in r.LogicalParents) _ = parent.Key;
+        // Optional audit metadata is validated before the revision is handed out, so a foreign or damaged
+        // manifest fails closed here rather than surfacing a half-trusted record to every reader.
+        _ = CommitMetadata.Stored(r.Commit);
         return r;
     }
 
@@ -244,7 +247,8 @@ public sealed partial class SnapshotStore
     public Stream OpenRead(GenerationId id, string path)
     {
         using var access = Enter();
-        if (ReadItems(id).Get(ReFS.CheckedRelative(path)) is not { Entry.Kind: EntryKind.File } item)
+        EnsureAvailable(id);
+        if (ReadOne(id, ReFS.CheckedRelative(path), default) is not { Entry.Kind: EntryKind.File } item)
             throw new FileNotFoundException(path);
         string file = Source(item);
         ReFS.NoLinks(file);

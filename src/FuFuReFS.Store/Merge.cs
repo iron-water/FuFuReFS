@@ -53,7 +53,7 @@ public sealed record MergeRule(string Pattern, MergeStrategy Strategy);
 /// also covers everything below it. Matching is case-insensitive on Windows, like the rest of the store. Rules are
 /// declarative: they never read or write files.
 /// </summary>
-public sealed class MergeRules
+public sealed partial class MergeRules
 {
     private readonly List<MergeRule> rules = [];
     private readonly List<PathPattern> patterns = [];
@@ -137,7 +137,10 @@ public sealed record MergePlanEntry(string RelativePath, TreeEntry? Base, TreeEn
     public string? Detail { get; init; }
 
     /// <summary>True when base, ours and theirs all agree, so publishing or materialising the path is a no-op.</summary>
-    public bool IsUnchanged => Strategy == MergeStrategy.Ours && MergePlanner.Agrees(Ours, Base) && MergePlanner.Agrees(Theirs, Base);
+    public bool IsUnchanged => OriginalPath == null && Strategy == MergeStrategy.Ours && MergePlanner.Agrees(Ours, Base) && MergePlanner.Agrees(Theirs, Base);
+
+    /// <summary>Pre-move path in the merge base when a logical identity was relocated.</summary>
+    public string? OriginalPath { get; init; }
 
     /// <summary>Kind the merged tree should hold at this path; null when the path is in conflict or ends up absent.</summary>
     public EntryKind? ResultKind => Strategy switch
@@ -226,9 +229,19 @@ internal static class MergePlanner
         ArgumentNullException.ThrowIfNull(ours);
         ArgumentNullException.ThrowIfNull(theirs);
         ArgumentNullException.ThrowIfNull(rules);
-        var baseEntries = Index(baseline);
-        var oursEntries = Index(ours);
-        var theirsEntries = Index(theirs);
+        return PlanCore(Index(baseline), Index(ours), Index(theirs), rules);
+    }
+
+    internal static MergePlan PlanEntries(IEnumerable<Item> baseline, IEnumerable<Item> ours, IEnumerable<Item> theirs, MergeRules rules)
+    {
+        static Dictionary<string, TreeEntry> Map(IEnumerable<Item> items) => items
+            .Where(i => i.Policy == EntryPolicy.Track).ToDictionary(i => i.Path, i => i.Entry, PathComparer);
+        return PlanCore(Map(baseline), Map(ours), Map(theirs), rules);
+    }
+
+    private static MergePlan PlanCore(Dictionary<string, TreeEntry> baseEntries, Dictionary<string, TreeEntry> oursEntries,
+        Dictionary<string, TreeEntry> theirsEntries, MergeRules rules)
+    {
         var union = new SortedSet<string>(PathComparer);
         union.UnionWith(baseEntries.Keys);
         union.UnionWith(oursEntries.Keys);
@@ -245,6 +258,17 @@ internal static class MergePlanner
             var other = theirsEntries.GetValueOrDefault(path);
             var rule = rules.Count == 0 ? null : rules.Lookup(PathPattern.Split(path, nameof(path)));
             var strategy = Decide(guess, mine, other, rule, contentMergeAvailable, out string? detail);
+            if (rules.Decision(path) is { } decision)
+            {
+                strategy = decision.Action switch
+                {
+                    MergeSessionAction.Ours => MergeStrategy.Ours,
+                    MergeSessionAction.Theirs => MergeStrategy.Theirs,
+                    MergeSessionAction.Content => MergeStrategy.ContentMerge,
+                    _ => throw new InvalidDataException("Unknown session decision.")
+                };
+                detail = null;
+            }
             string? parent = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(parent) && kinds.TryGetValue(parent, out var ancestor) && ancestor != ResultKind.Directory &&
                 strategy != MergeStrategy.Conflict && !Deletes(strategy, mine, other))
@@ -346,7 +370,7 @@ internal static class MergePlanner
                 }
                 if (!contentMergeAvailable)
                 {
-                    detail = "Rule asks for a content merge but MergeRules.ContentMerger is not set.";
+                    detail = "Rule asks for a content merge but the content merger (MergeRules.ContentMerger) is not set.";
                     return MergeStrategy.Conflict;
                 }
                 return MergeStrategy.ContentMerge;

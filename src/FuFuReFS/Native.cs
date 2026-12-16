@@ -25,7 +25,7 @@ internal static unsafe class Native
 
     internal static VolumeCapabilities Probe(string path)
     {
-        if (!OperatingSystem.IsWindows()) return new(null, null, 0, false, null, "ReFS block cloning requires Windows.");
+        if (!OperatingSystem.IsWindows()) return ReFS.ProbeUnix(path);
         string? fs = null, id = null;
         try
         {
@@ -398,8 +398,14 @@ internal static unsafe class Native
     internal static SafeFileHandle OpenDirectoryList(string path) => OpenLink(path, FileReadData | FileReadAttributes);
 
     // Used while the newly created destination is still open exclusively. No second path lookup.
-    internal static Guid? TryFileIdentity(SafeFileHandle handle) =>
-        GetFileInformationByHandleEx(handle, 18, out var info, sizeof(FileIdInfo)) && info.Id != Guid.Empty ? info.Id : null;
+    internal static Guid? TryFileIdentity(SafeFileHandle handle) => TryFileIdentity(handle, out _);
+
+    internal static Guid? TryFileIdentity(SafeFileHandle handle, out ulong volume)
+    {
+        bool valid = GetFileInformationByHandleEx(handle, 18, out var info, sizeof(FileIdInfo));
+        volume = valid ? info.VolumeSerial : 0;
+        return valid && info.Id != Guid.Empty ? info.Id : null;
+    }
 
     internal static Guid FileIdentity(string path)
     {
@@ -419,12 +425,128 @@ internal static unsafe class Native
         var error = Marshal.GetLastPInvokeError(); h.Dispose(); throw new Win32Exception(error);
     }
 
-    internal static string LongPath(string path) => path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
+    internal static string LongPath(string path) => !OperatingSystem.IsWindows() ? path
+        : path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
         : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
 
     internal static string StripLongPrefix(string longPath) =>
         longPath.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + longPath[8..]
         : longPath.StartsWith(@"\\?\", StringComparison.Ordinal) ? longPath[4..] : longPath;
+
+    private const ulong FicloneRequest = 0x40049409;
+    private const ulong XfsGeometryRequest = 0x8070587C;
+    private const uint XfsGeometryReflinkFlag = 0x100000;
+    private const uint CloneNoOwnerCopy = 0x0002;
+
+    // FICLONE takes the source descriptor by value and clones the complete file into the destination.
+    internal static bool TryCloneFileLinux(SafeFileHandle source, SafeFileHandle destination, out int errno)
+    {
+        int sourceFd = source.DangerousGetHandle().ToInt32();
+        int destinationFd = destination.DangerousGetHandle().ToInt32();
+        while (true)
+        {
+            int result = Ioctl(destinationFd, (nuint)FicloneRequest, unchecked((nuint)(uint)sourceFd));
+            if (result == 0) { errno = 0; return true; }
+            errno = Marshal.GetLastPInvokeError();
+            if (errno != 4) return false; // Retry EINTR.
+        }
+    }
+
+    // clonefile(2) creates the destination and fails if it already exists. CLONE_NOOWNERCOPY
+    // matches the portable path's ownership rules and avoids EPERM when cloning another user's readable file.
+    internal static bool TryCloneFileDarwin(string source, string destination, out int errno)
+    {
+        int result = DarwinCloneFile(source, destination, CloneNoOwnerCopy);
+        if (result == 0) { errno = 0; return true; }
+        errno = Marshal.GetLastPInvokeError();
+        return false;
+    }
+
+    internal static bool TryGetLinuxStatFs(string path, out ulong type, out long blockSize, out long fragmentSize,
+        out ulong fsid, out int errno)
+    {
+        byte* buffer = stackalloc byte[256];
+        if (StatFs(path, buffer) != 0)
+        {
+            type = 0; blockSize = 0; fragmentSize = 0; fsid = 0;
+            errno = Marshal.GetLastPInvokeError();
+            return false;
+        }
+        errno = 0;
+        if (IntPtr.Size == sizeof(long))
+        {
+            // Linux 64-bit statfs: f_type, f_bsize, ..., f_fsid, ..., f_frsize.
+            type = *(ulong*)buffer;
+            blockSize = *(long*)(buffer + 8);
+            fsid = *(ulong*)(buffer + 56);
+            fragmentSize = *(long*)(buffer + 72);
+        }
+        else
+        {
+            type = *(uint*)buffer;
+            blockSize = *(uint*)(buffer + 4);
+            fragmentSize = blockSize;
+            fsid = 0;
+        }
+        return true;
+    }
+
+    // XFS can be formatted without reflink; FSGEOMETRY reports that before a clone is attempted.
+    // Opening without blocking or leaking the descriptor keeps probing a read-only operation.
+    internal static bool TryGetXfsReflink(string path, out bool hasReflink)
+    {
+        hasReflink = true;
+        const int openReadOnly = 0, openNonBlock = 0x800, openCloseOnExec = 0x80000;
+        int fd = OpenPath(path, openReadOnly | openNonBlock | openCloseOnExec);
+        if (fd < 0) return false;
+        try
+        {
+            byte* buffer = stackalloc byte[112];
+            new Span<byte>(buffer, 112).Clear();
+            if (Ioctl(fd, (nuint)XfsGeometryRequest, (nuint)buffer) != 0) return false;
+            hasReflink = (*(uint*)(buffer + 92) & XfsGeometryReflinkFlag) != 0;
+            return true;
+        }
+        finally { _ = CloseFd(fd); }
+    }
+
+    internal static bool TryGetLinuxDeviceId(string path, out ulong device)
+    {
+        byte* buffer = stackalloc byte[512];
+        if (StatPath(path, buffer) != 0) { device = 0; return false; }
+        // st_dev is the leading member of struct stat on Linux (64-bit dev_t on supported ABIs).
+        device = *(ulong*)buffer;
+        return true;
+    }
+
+    internal static bool TryGetDarwinStatFs(string path, out uint blockSize, out string fileSystem,
+        out string mountPoint, out string mountFrom, out int errno)
+    {
+        byte* buffer = stackalloc byte[2304];
+        new Span<byte>(buffer, 2304).Clear();
+        // On Intel macOS the unsuffixed statfs still returns the legacy layout.
+        int result = RuntimeInformation.ProcessArchitecture == Architecture.X64
+            ? DarwinStatFs64(path, buffer) : StatFs(path, buffer);
+        if (result != 0)
+        {
+            blockSize = 0; fileSystem = mountPoint = mountFrom = "";
+            errno = Marshal.GetLastPInvokeError();
+            return false;
+        }
+        errno = 0;
+        blockSize = *(uint*)buffer;
+        fileSystem = ReadUtf8(buffer, 72, 16);
+        mountPoint = ReadUtf8(buffer, 88, 1024);
+        mountFrom = ReadUtf8(buffer, 1112, 1024);
+        return true;
+    }
+
+    private static string ReadUtf8(byte* buffer, int offset, int maxLength)
+    {
+        var span = new ReadOnlySpan<byte>(buffer + offset, maxLength);
+        int length = span.IndexOf((byte)0);
+        return Encoding.UTF8.GetString(length < 0 ? span : span[..length]);
+    }
 
     private static IOException IoError(int win32Error, string path, string prefix = "") =>
         win32Error switch
@@ -461,6 +583,13 @@ internal static unsafe class Native
     [DllImport("kernel32", EntryPoint = "SetFileInformationByHandle", ExactSpelling = true, SetLastError = true)] private static extern bool SetDispositionInfoEx(SafeFileHandle h, int cls, ref FileDispositionInfoEx info, int size);
     [DllImport("kernel32", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, char* path, uint size, uint flags);
     [DllImport("libc", SetLastError = true)] private static extern int mkdir([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+    [DllImport("libc", EntryPoint = "ioctl", SetLastError = true)] private static extern int Ioctl(int fd, nuint request, nuint arg);
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)] private static extern int OpenPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)] private static extern int CloseFd(int fd);
+    [DllImport("libc", EntryPoint = "clonefile", SetLastError = true)] private static extern int DarwinCloneFile([MarshalAs(UnmanagedType.LPUTF8Str)] string source, [MarshalAs(UnmanagedType.LPUTF8Str)] string destination, uint flags);
+    [DllImport("libc", EntryPoint = "statfs$INODE64", SetLastError = true)] private static extern int DarwinStatFs64([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte* buffer);
+    [DllImport("libc", EntryPoint = "statfs", SetLastError = true)] private static extern int StatFs([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte* buffer);
+    [DllImport("libc", EntryPoint = "stat", SetLastError = true)] private static extern int StatPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte* buffer);
     [DllImport("kernel32", EntryPoint = "DeviceIoControl", ExactSpelling = true, SetLastError = true)] private static extern bool Query(SafeFileHandle h, uint code, ref VolumeState input, int size, out VolumeState output, int capacity, out uint written, nint overlapped);
     [DllImport("kernel32", EntryPoint = "DeviceIoControl", ExactSpelling = true, SetLastError = true)] private static extern bool DuplicateRanges(SafeFileHandle h, uint code, ref Duplicate input, int size, nint output, int capacity, out uint written, nint overlapped);
     [DllImport("kernel32", EntryPoint = "DeviceIoControl", ExactSpelling = true, SetLastError = true)] private static extern bool SetSparseIo(SafeFileHandle h, uint code, ref FileSetSparseBuffer input, int size, nint output, int capacity, out uint written, nint overlapped);

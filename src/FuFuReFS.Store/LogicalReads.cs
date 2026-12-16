@@ -61,7 +61,7 @@ public sealed partial class SnapshotStore
     internal TreeEntry? Stat(GenerationId id, string path)
     {
         using var access = Enter();
-        return ReadSnapshot(id, default).Items.Get(ReFS.CheckedRelative(path))?.Entry;
+        return ReadOne(id, ReFS.CheckedRelative(path), default)?.Entry;
     }
 
     internal IReadOnlyList<TextMatch> FindText(GenerationId id, string text, string pattern, int maxMatches,

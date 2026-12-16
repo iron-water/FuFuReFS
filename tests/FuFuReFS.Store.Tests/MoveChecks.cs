@@ -16,7 +16,7 @@ internal static class MoveChecks
             Policy = name => name == "hidden" ? EntryPolicy.Exclude : name == "obj" ? EntryPolicy.SnapshotOnly : EntryPolicy.Track,
             CompactEvery = 4
         });
-        s.Initialize("main", P(""));
+        var initial = s.Initialize("main", P(""));
         using var w = s.Attach("main", P(""));
         Checkpoint Take(string label)
         {
@@ -32,6 +32,14 @@ internal static class MoveChecks
         File.SetLastWriteTimeUtc(P("other/moved/sub/changed"), stamp);
         var c = Take("move with same-name replacement and identical-metadata child write");
         if (refs && (c.ReusedHashes < 1 || c.HashedFiles != 2)) throw new Exception("Did not isolate dirty children.");
+        if (refs)
+        {
+            foreach (var child in new[] { "", "/sub", "/sub/changed", "/sub/unchanged" })
+                if (s.GetLogicalId(initial, "old" + child) is not Guid original ||
+                    s.GetLogicalId(c.Id, "other/moved" + child) != original || s.GetLogicalId(c.Id, "old" + child) == original)
+                    throw new Exception("Lost or duplicated logical identity under moved directory: " + child);
+            Console.WriteLine("PASS journal-backed directory move preserves child identities through edits and replacement");
+        }
         using (var r = new StreamReader(s.OpenRead(c.Id, Path.Combine("other", "moved", "sub", "changed"))))
             if (r.ReadToEnd() != "now") throw new Exception("Missed dirty moved child.");
         Directory.Move(P("other/moved"), P("temp"));
@@ -78,6 +86,9 @@ internal static class MoveChecks
         File.Move(block, Path.Combine(tree, "moved"));
         File.WriteAllBytes(block, bytes);
         var tip = writer.Checkpoint().Id;
+        if (store.GetLogicalId(owner, "block") is not Guid original || store.GetLogicalId(tip, "moved") != original ||
+            store.GetLogicalId(tip, "block") == original) throw new Exception("Renamed and recreated files share identity.");
+        Console.WriteLine("PASS a renamed file retains its identity while an identical replacement gets a new one");
         using var fork = store.ForkDeferred(tip, Path.Combine(root, "shared-fork"), new() { BatchSize = 1 });
         fork.WaitForReadyAsync().GetAwaiter().GetResult();
         var state = Path.Combine(store.Root, "generations", owner.Value, "rotation", "state.json");

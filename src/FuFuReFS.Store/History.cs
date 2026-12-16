@@ -72,7 +72,7 @@ public sealed partial class SnapshotStore
     }
 
     private RevisionInfo Info(Revision r) => new(r.Id, r.StorageParent, r.Depth, Array.AsReadOnly(r.LogicalParents),
-        r.CreatedUtc, r.HistoryTruncated, File.Exists(ExpiredPath(r.Id)));
+        r.CreatedUtc, r.HistoryTruncated, File.Exists(ExpiredPath(r.Id))) { Commit = r.Commit };
 
     /// <summary>Returns the unique best common ancestor. Incomplete, unrelated or ambiguous histories fail closed.</summary>
     public GenerationId FindMergeBase(GenerationId ours, GenerationId theirs, CancellationToken ct = default)

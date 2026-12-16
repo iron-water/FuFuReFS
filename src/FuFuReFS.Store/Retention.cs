@@ -1,8 +1,11 @@
+using System.Diagnostics;
+
 namespace FuFuReFS.Store;
 
 public sealed record GcOptions
 {
-    /// <summary>Zero collects every eligible object. Otherwise stop sweeping at this logical size.</summary>
+    /// <summary>Zero collects every eligible object. Otherwise stop at this logical size. If already
+    /// within the target on entry, skip all work, including CurrentOnly and closed binding removal.</summary>
     public long BudgetBytes { get; init; }
     public bool KeepClosedWorkspaces { get; init; } = true;
     public TimeSpan MinimumAge { get; init; }
@@ -13,11 +16,40 @@ public sealed record GcOptions
     public TimeSpan RetentionWindow { get; init; }
     /// <summary>Explicitly compact and truncate each head, pin and protected workspace, discarding earlier history.</summary>
     public bool CurrentOnly { get; init; }
+    /// <summary>Soft time budget, checked between steps after a complete mark and scan. Zero disables it.
+    /// An eligible call settles at least one step to allow progress even when the scan exceeds the budget.</summary>
+    public TimeSpan TimeBudget { get; init; }
+    /// <summary>Maximum logical steps per call (RetentionSteps + Deleted). A closed binding removal,
+    /// manifest truncation, expiration or retired directory each count as one. Zero means unbounded.</summary>
+    public int MaxDeletes { get; init; }
+    /// <summary>Stop after reclaiming this many logical bytes. The last indivisible entry may exceed the limit.
+    /// Zero disables the byte limit.</summary>
+    public long MaxReclaimedBytes { get; init; }
+    /// <summary>Offer retired generation directories to the deferred reclaim queue instead of deleting them
+    /// inline. This reuses the workspace reclamation protocol: intent record, atomic rename and resumable
+    /// sweep. Admission limits (MaxPendingReclaims, MaxPendingReclaimBytes) fall back to a synchronous delete.</summary>
+    public bool DeferredRetire { get; init; }
 }
 public sealed record GcReport(int Removed, long ReclaimedBytes, long RemainingBytes, bool OverBudget)
 {
     public int ExpiredSnapshots { get; init; }
     public int TruncatedSnapshots { get; init; }
+    public int ClosedBindingsRemoved { get; init; }
+    public int RetentionSteps => ClosedBindingsRemoved + ExpiredSnapshots + TruncatedSnapshots;
+    public int PendingRetentionSteps { get; init; }
+    /// <summary>Entries deleted in the sweep, excluding the preceding retention steps.</summary>
+    public int Deleted { get; init; }
+    /// <summary>Retired directories offered to the deferred reclaim queue. A dry run reports the directories
+    /// it would offer; admission depends on the live queue and can fall back to a synchronous delete.</summary>
+    public int DeferredRetires { get; init; }
+    /// <summary>Eligible entries this call did not process, either left for a following call or preserved by
+    /// the byte target. Zero means nothing eligible is known to remain.</summary>
+    public int PendingDeletes { get; init; }
+    /// <summary>Logical bytes the pending entries are predicted to reclaim, from this call's scan.</summary>
+    public long PendingBytes { get; init; }
+    /// <summary>True when this call met the byte target or exhausted every eligible entry. False when a
+    /// per-call limit stopped the sweep; repeating the same call continues.</summary>
+    public bool Complete { get; init; } = true;
 }
 public sealed record BackupFile(string Sha256, long Bytes, string Source, IReadOnlyList<string> RestorePaths);
 public sealed record BackupPlan(IReadOnlyList<string> Metadata, IReadOnlyList<BackupFile> Files)
@@ -70,10 +102,12 @@ public sealed partial class SnapshotStore
             {
                 try
                 {
-                    using var probe = new FileStream(Path.ChangeExtension(file, ".lease"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    // Probe without creating the marker: a missing lease file also means no live writer.
+                    using var probe = new FileStream(Path.ChangeExtension(file, ".lease"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
                     inactive.Add(file);
                     continue;
                 }
+                catch (FileNotFoundException) { inactive.Add(file); continue; }
                 catch (IOException e) when ((e.HResult & 65535) is 11 or 32 or 33) { }
             }
             metadata.Add(file);
@@ -163,20 +197,27 @@ public sealed partial class SnapshotStore
         return new FileInfo(manifest).Length + new FileInfo(cut).Length - priorBytes;
     }
 
-    public GcReport CollectGarbage(GcOptions? options = null, CancellationToken ct = default)
+    private sealed record GcCandidate(GenerationId Id, string Path, bool Directory, long Size, DateTime Time, bool Manifest);
+
+    private static void CheckGcOptions(GcOptions options)
     {
-        options ??= new();
         ArgumentOutOfRangeException.ThrowIfNegative(options.BudgetBytes);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.KeepLast, 1);
-        if (options.MinimumAge < TimeSpan.Zero || options.RetentionWindow < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options));
-        using var guard = Enter(ct, true);
-        var live = Trace(options, ct);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxDeletes);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxReclaimedBytes);
+        if (options.MinimumAge < TimeSpan.Zero || options.RetentionWindow < TimeSpan.Zero || options.TimeBudget < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options));
+    }
+
+    // One scan classifies and sizes every generation for collection, dry runs and forecasts alike.
+    private (long Total, Dictionary<GenerationId, long> Sizes, List<GcCandidate> Candidates) ScanGarbage(
+        Roots live, GcOptions options, DateTime now, CancellationToken ct)
+    {
         var listing = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false,
             AttributesToSkip = FileAttributes.ReparsePoint };
-        long total = 0, freed = 0;
-        int count = 0;
-        var candidates = new List<(string Path, bool Directory, long Size, DateTime Time, bool Manifest)>();
-        var now = DateTime.UtcNow;
+        long total = 0;
+        var sizes = new Dictionary<GenerationId, long>();
+        var candidates = new List<GcCandidate>();
         foreach (var dir in Directory.EnumerateDirectories(Path.Combine(Root, "generations")))
         {
             ct.ThrowIfCancellationRequested();
@@ -184,9 +225,10 @@ public sealed partial class SnapshotStore
             string name = Path.GetFileName(dir);
             bool incomplete = name.EndsWith(".building", StringComparison.Ordinal);
             if (!Guid.TryParseExact(incomplete ? name[..^9] : name, "N", out _)) continue;
-            var id = new GenerationId(name);
+            var id = new GenerationId(incomplete ? name[..^9] : name);
             var modified = Directory.GetLastWriteTimeUtc(dir);
-            bool manifest = live.Revisions.Contains(id), owner = live.Owners.Contains(id);
+            // An interrupted staging directory is never reachable from a manifest and is collected as garbage.
+            bool manifest = !incomplete && live.Revisions.Contains(id), owner = !incomplete && live.Owners.Contains(id);
             // An owner can outlive its manifest. Do not partially retire a still-young manifest's data.
             bool protectOwner = !manifest && owner && options.MinimumAge > TimeSpan.Zero &&
                 now - File.GetLastWriteTimeUtc(ManifestPath(id)) < options.MinimumAge;
@@ -206,40 +248,110 @@ public sealed partial class SnapshotStore
                     if (owner) continue;
                 }
                 else if (manifest || relative is not ("manifest.bin" or "history.cut" or "data.reclaimed")) continue;
-                candidates.Add((file.FullName, false, file.Length, file.LastWriteTimeUtc, relative == "manifest.bin"));
+                candidates.Add(new(id, file.FullName, false, file.Length, file.LastWriteTimeUtc, relative == "manifest.bin"));
             }
             total += size;
-            if (!manifest && !owner && now - modified >= options.MinimumAge) candidates.Add((dir, true, size, modified, false));
+            sizes[id] = size;
+            if (!manifest && !owner && now - modified >= options.MinimumAge)
+                candidates.Add(new(id, dir, true, size, modified, false));
         }
-        if (options.BudgetBytes > 0 && total <= options.BudgetBytes) return new(0, 0, total, false);
-        if (!options.DryRun)
+        return (total, sizes, candidates);
+    }
+
+    // Retired manifests go first so an interruption never leaves a reopenable snapshot behind.
+    private static GcCandidate[] SweepOrder(List<GcCandidate> candidates) =>
+        candidates.OrderByDescending(d => d.Manifest).ThenBy(d => d.Time).ToArray();
+
+    public GcReport CollectGarbage(GcOptions? options = null, CancellationToken ct = default)
+    {
+        options ??= new();
+        CheckGcOptions(options);
+        using var guard = Enter(ct, true);
+        long started = Stopwatch.GetTimestamp();
+        var live = Trace(options, ct);
+        var (total, _, candidates) = ScanGarbage(live, options, DateTime.UtcNow, ct);
+        var ordered = SweepOrder(candidates);
+        int retention = live.Inactive.Count + live.Cut.Count + live.Expire.Count;
+        // A positive budget has always gated the entire operation, even a destructive history cut.
+        if (options.BudgetBytes > 0 && total <= options.BudgetBytes)
+            return new(0, 0, total, false) { PendingRetentionSteps = retention,
+                PendingDeletes = ordered.Length, PendingBytes = ordered.Sum(c => c.Size) };
+        long freed = 0;
+        int removed = 0, deleted = 0, expired = 0, truncated = 0, deferred = 0, closed = 0, steps = 0;
+        bool Spent() => (options.MaxDeletes > 0 && steps >= options.MaxDeletes) ||
+            (options.TimeBudget > TimeSpan.Zero && steps > 0 && Stopwatch.GetElapsedTime(started) >= options.TimeBudget);
+        // Retention must finish before any sweep. Each step is atomic and idempotent; a resumed call
+        // re-traces the remaining roots instead of trusting the previous candidate list.
+        foreach (var path in live.Inactive)
         {
-            foreach (var path in live.Inactive) File.Delete(path);
-            // Compact descendants first. An interruption never strands a live delta behind a shortened chain.
-            foreach (var info in live.Cut.OrderByDescending(x => x.Depth)) total += Truncate(info);
-            foreach (var id in live.Expire)
+            if (Spent()) break;
+            ct.ThrowIfCancellationRequested();
+            if (!options.DryRun) File.Delete(path);
+            closed++;
+            steps++;
+        }
+        if (!Spent())
+            foreach (var info in live.Cut.OrderByDescending(x => x.Depth))
+            {
+                if (Spent()) break;
+                ct.ThrowIfCancellationRequested();
+                if (!options.DryRun) total += Truncate(info);
+                truncated++;
+                steps++;
+            }
+        foreach (var id in live.Expire)
+        {
+            if (Spent()) break;
+            ct.ThrowIfCancellationRequested();
+            if (!options.DryRun)
             {
                 Write(ExpiredPath(id), true, false);
                 total += new FileInfo(ExpiredPath(id)).Length;
             }
+            expired++;
+            steps++;
+        }
+        if (!options.DryRun)
+        {
             readView = null;
             lock (spareGate) spare = null;
         }
-        // A budget limit or cancellation can stop the sweep at any entry. Drop retired owner manifests
-        // before individual payloads so no partially reclaimed snapshot can be reopened or pinned.
-        foreach (var entry in candidates.OrderByDescending(d => d.Manifest).ThenBy(d => d.Time))
+        int pendingRetention = retention - steps;
+        bool metadata = pendingRetention == 0;
+        // A budget limit, a per-call limit or cancellation can stop the sweep at any entry. Drop retired owner
+        // manifests before individual payloads so no partially reclaimed snapshot can be reopened or pinned.
+        int index = 0;
+        bool target = false;
+        for (; metadata && index < ordered.Length; index++)
         {
-            if (options.BudgetBytes > 0 && total - freed <= options.BudgetBytes) break;
+            var entry = ordered[index];
+            if (options.BudgetBytes > 0 && total - freed <= options.BudgetBytes) { target = true; break; }
+            if (options.MaxReclaimedBytes > 0 && freed >= options.MaxReclaimedBytes) break;
+            if (Spent()) break;
             ct.ThrowIfCancellationRequested();
-            if (!options.DryRun)
+            if (options.DryRun)
             {
-                if (entry.Directory) ReFS.DeleteDirectory(entry.Path, cancellationToken: ct);
-                else ReFS.DeleteSingleEntry(entry.Path, false);
+                if (options.DeferredRetire && entry.Directory) deferred++;
             }
-            if (entry.Directory || entry.Manifest) count++;
+            // A retired directory is queued with the same durable protocol as a destroyed workspace, so a
+            // bounded call never waits for recursive deletion and an interruption resumes through the sweep.
+            else if (entry.Directory && options.DeferredRetire && Identity(entry.Path) is { } identity &&
+                TryRetireDirectory(entry.Path, identity, ct).Queued) deferred++;
+            else if (entry.Directory) ReFS.DeleteDirectory(entry.Path, cancellationToken: ct);
+            else ReFS.DeleteSingleEntry(entry.Path, false);
+            if (entry.Directory || entry.Manifest) removed++;
             freed += entry.Size;
+            deleted++;
+            steps++;
         }
-        return new(count, freed, total - freed, options.BudgetBytes > 0 && total - freed > options.BudgetBytes)
-            { ExpiredSnapshots = live.Expire.Count, TruncatedSnapshots = live.Cut.Count };
+        long pendingBytes = 0;
+        for (int i = index; i < ordered.Length; i++) pendingBytes += ordered[i].Size;
+        return new(removed, freed, total - freed, options.BudgetBytes > 0 && total - freed > options.BudgetBytes)
+        {
+            ExpiredSnapshots = expired, TruncatedSnapshots = truncated, Deleted = deleted, DeferredRetires = deferred,
+            ClosedBindingsRemoved = closed, PendingRetentionSteps = pendingRetention,
+            PendingDeletes = ordered.Length - index, PendingBytes = pendingBytes,
+            Complete = metadata && (target || index == ordered.Length)
+        };
     }
 }

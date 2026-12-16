@@ -25,7 +25,7 @@ public sealed partial class Workspace
     // The caller holds Gate, the exclusive workspace lease and a shared store lock throughout.
     // Mark the on-disk binding incomplete before the first destructive operation. If the process
     // stops during repair, OpenWorkspace cannot expose a partly reverted directory as ready.
-    internal Workspace? TryRefork(WarmPool pool, RecycleProof proof, double ratio, CancellationToken ct, out RecycleWork work)
+    internal Workspace? TryRefork(WarmPool pool, RecycleProof proof, double ratio, double byteRatio, CancellationToken ct, out RecycleWork work)
     {
         work = default;
         bool marked = false, handedOff = false;
@@ -38,7 +38,7 @@ public sealed partial class Workspace
             marked = true;
             DetachProof();
             proof.Rewind(ct);
-            if (!Store.ReconcileRecycled(Root, proof, head, ratio, idle: false, ct, out work)) return null;
+            if (!Store.ReconcileRecycled(Root, proof, head, ratio, byteRatio, idle: false, ct, out work)) return null;
             var next = Store.BindRecycled(new(Root, true, head, head, binding.Identity), proof, ct, samePath: true);
             if (Store.Head(pool.Branch) != head) return null;
             ct.ThrowIfCancellationRequested();
@@ -77,7 +77,7 @@ public sealed partial class WarmPool
                 var previous = proof.Basis.Id;
                 try
                 {
-                    if (current.TryRefork(this, proof, options.AdvanceRatio, ct, out var work) is { } next)
+                    if (current.TryRefork(this, proof, options.AdvanceRatio, options.RepairByteRatio, ct, out var work) is { } next)
                     {
                         lock (gate)
                         {
@@ -103,6 +103,7 @@ public sealed partial class WarmPool
         removedFiles += work.Removed;
         retainedFiles += work.Retained;
         rescannedDirectories += work.Scanned;
+        Interlocked.Add(ref incrementalRepairs, work.Incremental);
     }
 }
 

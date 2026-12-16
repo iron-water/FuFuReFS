@@ -213,6 +213,6 @@ public sealed partial class WarmPool
         // With no files, Recycled was never called. The returned directory still needs strict adoption,
         // even when the generation only contains empty directories.
         if (index.FileCount == 0) tracking = tracking.Advance(path, basis, replace, ct);
-        return new WarmEntry(path, initial.Current, index, tracking);
+        return new WarmEntry(path, initial.Current, index, tracking, Epoch: NextEpoch());
     }
 }

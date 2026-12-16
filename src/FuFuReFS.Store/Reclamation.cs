@@ -38,12 +38,20 @@ public sealed partial class SnapshotStore
 
     private FileStream Admission(CancellationToken ct) => AtomicFiles.Lock(PathIn("locks", "retire"), ct);
 
-    internal ReclaimReceipt TryRetire(Binding binding, CancellationToken ct)
+    internal ReclaimReceipt TryRetire(Binding binding, CancellationToken ct) =>
+        TryRetireDirectory(binding.Root, binding.Identity!.Value, ct);
+
+    /// <summary>Queue any private store directory for the durable deferred deletion used by workspace
+    /// destruction: the same admission limits, identity check, intent record, atomic rename and resumable
+    /// sweep. Collection retires whole generations through it so a bounded call never waits for a recursive
+    /// delete and an interruption always resumes from the recorded intent.</summary>
+    internal ReclaimReceipt TryRetireDirectory(string root, Guid identity, CancellationToken ct)
     {
         if (Options.MaxPendingReclaims == 0 || Options.MaxPendingReclaimBytes == 0) return new(false, "disabled", 0);
+        if (identity == Guid.Empty) return new(false, "identity-unavailable", 0);
         long bytes = 0;
         var dirs = new Stack<string>();
-        dirs.Push(binding.Root);
+        dirs.Push(root);
         while (dirs.TryPop(out var dir))
         {
             ReFS.NoLinks(dir);
@@ -68,15 +76,15 @@ public sealed partial class SnapshotStore
             remaining -= pending.Bytes;
         }
         string target = Path.Combine(Trash, Guid.NewGuid().ToString("N"));
-        var intent = new Intent(binding.Root, binding.Identity!.Value, bytes);
+        var intent = new Intent(root, identity, bytes);
         ct.ThrowIfCancellationRequested();
         Write(target + ".pending", intent, false);
-        CheckRetiredIdentity(binding.Root, intent);
-        try { Directory.Move(binding.Root, target); }
+        CheckRetiredIdentity(root, intent);
+        try { Directory.Move(root, target); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // Never delete by the old name after an ambiguous rename.
-            CheckRetiredIdentity(binding.Root, intent);
+            CheckRetiredIdentity(root, intent);
             File.Delete(target + ".pending");
             return new(false, "move-failed: " + e.Message, bytes);
         }

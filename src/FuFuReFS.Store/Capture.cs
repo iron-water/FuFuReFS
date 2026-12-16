@@ -34,6 +34,8 @@ public sealed partial class SnapshotStore
         internal readonly HashSet<string> DirtyFiles = new(ReFS.PathComparer);
         internal readonly HashSet<Guid> DirtyIds = [];
         internal readonly HashSet<Guid> Moved = [];
+        private readonly HashSet<Guid> renamed = [];
+        private readonly HashSet<Guid> replaced = [];
         internal bool SimpleWindow = true;
         private readonly HashSet<string> unstable = new(ReFS.PathComparer);
 
@@ -43,6 +45,9 @@ public sealed partial class SnapshotStore
                 if (unstable.Contains(path)) return true;
             return false;
         }
+
+        internal bool Relocated(Guid id, string prior) => !replaced.Contains(id) &&
+            (renamed.Contains(id) || unstable.Count != 0 && BelowMove(Path.GetDirectoryName(prior)));
 
         internal int Read(string root, Guid rootId, DirectoryIndex index, ChangeJournal journal, UsnCursor since, CancellationToken ct,
             StoreOptions options, RecycleProof? recycling, HashSet<Guid>? restored)
@@ -70,6 +75,11 @@ public sealed partial class SnapshotStore
                 // and both parent rescans, but do not invalidate every clean child below this ID.
                 // Only identities in this index can ever reuse an old hash or a moved subtree.
                 // Bound memory by this tree, not the number of short-lived names on the volume.
+                if (prior != null && structural)
+                {
+                    if ((c.Reason & 0x3000) != 0) renamed.Add(c.FileId);
+                    if ((c.Reason & 0x0300) != 0) replaced.Add(c.FileId);
+                }
                 if (prior != null && directory && structural && restored?.Contains(c.FileId) != true)
                 {
                     Moved.Add(c.FileId);
@@ -251,13 +261,27 @@ public sealed partial class SnapshotStore
         return new(id, rootId, next, updates, missing, incremental, records, overflow, reason, hashed, reused, scanned)
             { SimpleWindow = incremental && frontier.SimpleWindow };
 
+        // An ID only proves a rename under an unbroken journal window. Never guess from equal bytes.
+        Guid LogicalIdentity(DirectoryIdentities.Entry info, Item? old, EntryKind kind)
+        {
+            if (incremental && info.Id is Guid physical && old?.Entry.FileId != physical &&
+                index.Names.TryGetValue(physical, out var from) && frontier.Relocated(physical, from) &&
+                index.Items[from] is { } moved && moved.Entry.Kind == kind)
+                return moved.Identity;
+            // A new file may occupy the old name, even below a directory replaced in the same window.
+            if (old?.Entry.Kind != kind || incremental && old.Entry.FileId is Guid priorId && priorId != info.Id &&
+                frontier.Relocated(priorId, old.Path)) return Guid.NewGuid();
+            return old.LogicalId;
+        }
+
         void Record(string path, DirectoryIdentities.Entry info, EntryPolicy policy, Item? old)
         {
             if (info.Directory || info.Link)
             {
                 var entry = info.Link ? ReFS.CaptureLink(root, path, info.Attributes.HasFlag(FileAttributes.Directory), info.Id) :
                     new TreeEntry(path, EntryKind.Directory, FileId: info.Id);
-                var item = new Item(entry with { SnapshotOnly = policy == EntryPolicy.SnapshotOnly }, null, info.Attributes, policy);
+                var item = new Item(entry with { SnapshotOnly = policy == EntryPolicy.SnapshotOnly }, null, info.Attributes, policy)
+                    { LogicalId = LogicalIdentity(info, old, entry.Kind) };
                 if (old != item) updates.Add(item);
                 return;
             }
@@ -367,7 +391,7 @@ public sealed partial class SnapshotStore
             var entry = new TreeEntry(path, EntryKind.File, info.Length, info.UtcTicks, info.Id, result.Digest, Mode: result.Mode)
                 { SnapshotOnly = policy == EntryPolicy.SnapshotOnly };
             var item = new Item(entry, prior?.Owner ?? id, info.Attributes, policy)
-                { OwnerPath = prior?.SourcePath == path ? null : prior?.SourcePath };
+                { OwnerPath = prior?.SourcePath == path ? null : prior?.SourcePath, LogicalId = LogicalIdentity(info, old, EntryKind.File) };
             if (old != item) updates.Add(item);
         }
     }
@@ -383,14 +407,14 @@ public sealed partial class SnapshotStore
     }
 
     internal CaptureResult Capture(string root, Revision? previous, DirectoryIndex? cache, CancellationToken ct,
-        GenerationId? mergedParent = null)
+        GenerationId? mergedParent = null, CommitMetadata? metadata = null)
     {
         var index = cache ?? new DirectoryIndex();
         int workers = Options.CloneOptions.MaxParallelism;
         // With quotas or policy callbacks retain the scan-before-writing contract, even on the first import.
-        bool pipeline = previous == null && workers >= 6 && Options.Policy == null && Options.SharedSmallFileEntries == 0 &&
+        bool pipeline = previous == null && workers >= 6 && Options.Policy == null && Options.OwnerCapacity == 0 &&
             Options.MaxFiles == int.MaxValue && Options.MaxLogicalBytes == long.MaxValue;
-        using var parallel = OperatingSystem.IsWindows() && (pipeline || previous != null && workers >= 2)
+        using var parallel = OperatingSystem.IsWindows() && !Options.ShareWholeFiles && (pipeline || previous != null && workers >= 2)
             ? new ParallelCapture(this) : null;
         var scan = Scan(root, previous, index, ct, parallel);
         var (id, rootId, next, updates, missing, incremental, records, _, reason, _, _, _) = scan;
@@ -403,7 +427,7 @@ public sealed partial class SnapshotStore
         // A current-only collection can compact the base of an already-open handle in another process.
         if (previous is { Depth: > 0 } && File.Exists(CutPath(previous.Id))) previous = ReadRevision(previous.Id);
         bool compact = previous == null || replaced || previous.Depth + 1 >= Options.CompactEvery;
-        int shared = Options.SharedSmallFileEntries == 0 ? 0 : ShareSmallFiles(root, id, updates, ct);
+        int shared = Options.OwnerCapacity == 0 ? 0 : ShareSmallFiles(root, id, updates, ct);
         if (emptyBase) index = new DirectoryIndex(updates.Count);
         else
         {
@@ -424,10 +448,11 @@ public sealed partial class SnapshotStore
         // A full rewrite already carries the destination IDs, including a move of the entire tree.
         if (!compact && inheritsEntries && rootId.HasValue && (index.PendingIds != null || previous?.Fork != null))
             revision = revision with { RootId = null, Cursor = null, Fork = new(rootId.Value, next, index.PendingIds) };
+        if (metadata != null) revision = revision with { Commit = metadata };
         index.PendingIds = null;
         if (pipeline) parallel?.FinishImport(root, index, rootId, next, ct);
         var digest = Save(revision, root, ct, parallel);
-        if (Options.SharedSmallFileEntries != 0) RememberSmallFiles(id, updates, ct);
+        if (Options.OwnerCapacity != 0) RememberSmallFiles(id, updates, ct);
         return new(revision, index, new(id, changed, incremental, records, reason)
             { SharedFiles = shared, HashedFiles = scan.HashedFiles, ReusedHashes = scan.ReusedHashes, ScannedDirectories = scan.ScannedDirectories },
             digest, scan.SimpleWindow);

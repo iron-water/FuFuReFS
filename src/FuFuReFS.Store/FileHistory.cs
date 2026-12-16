@@ -69,6 +69,9 @@ public sealed record FileVersion
     /// <summary>True when older history cannot be proven after this record: the history was cut or an ancestor
     /// manifest is gone. Page and ancestry bounds are reported by the page instead.</summary>
     public bool Boundary { get; init; }
+    /// <summary>Audit metadata recorded in this generation's manifest, when the change was committed with
+    /// one. Null for a generation that recorded none, including every generation older than the member.</summary>
+    public CommitMetadata? Commit { get; init; }
 }
 
 /// <summary>Bounds and continuation for one file history page.</summary>
@@ -125,6 +128,8 @@ public sealed record FileContentVersion
     public bool SnapshotOnly { get; init; }
     /// <summary>True when this content's generation was marked reclaimed by garbage collection.</summary>
     public bool DataReclaimed { get; init; }
+    /// <summary>Audit metadata recorded in the manifest of <see cref="Generation"/>, or null when it recorded none.</summary>
+    public CommitMetadata? Commit { get; init; }
 }
 
 /// <summary>Bounds and continuation for one content version page.</summary>
@@ -394,7 +399,8 @@ public sealed partial class SnapshotStore
             MergeParent = mergeParent,
             DataReclaimed = File.Exists(ExpiredPath(revision.Id)),
             HistoryTruncated = revision.HistoryTruncated,
-            Boundary = boundary
+            Boundary = boundary,
+            Commit = revision.Commit
         };
     }
 
@@ -591,7 +597,8 @@ public sealed partial class SnapshotStore
                     PayloadPath = item.SourcePath,
                     Readable = VersionAvailable(revision.Id, item, ct),
                     SnapshotOnly = item.Entry.SnapshotOnly,
-                    DataReclaimed = File.Exists(ExpiredPath(revision.Id))
+                    DataReclaimed = File.Exists(ExpiredPath(revision.Id)),
+                    Commit = revision.Commit
                 });
             }
             if (end is { } reason)
@@ -686,6 +693,28 @@ public sealed partial class SnapshotStore
         _ = from.Key;
         _ = to.Key;
         using var access = Enter();
+        // A ChangeSet overlay already holds both validated views. Confirm the entire storage chain on
+        // disk before touching it; a history cut invalidates this proof. No need to hash two full trees.
+        var cached = readView;
+        if (cached?.State is { Origin: { Proof: { } originProof } prior } tip &&
+            ReferenceEquals(prior.Items.Base, tip.Items.Base) &&
+            ((cached.Chain[0].Id == to && originProof[0].Id == from) || (cached.Chain[0].Id == from && originProof[0].Id == to)) &&
+            cached.Chain.Length > originProof.Length && cached.Chain[^originProof.Length].Id == originProof[0].Id && Matches(cached.Chain, default))
+        {
+            var (left, right) = cached.Chain[0].Id == to ? (prior.Items, tip.Items) : (tip.Items, prior.Items);
+            var rows = new List<TreeChange>();
+            foreach (string name in tip.Items.ChangedNames.Union(prior.Items.ChangedNames, ReFS.PathComparer))
+            {
+                var a = left.Get(name)?.Entry;
+                var b = right.Get(name)?.Entry;
+                if (!includeSnapshotOnly && (a?.SnapshotOnly == true || b?.SnapshotOnly == true)) continue;
+                if (a == null && b == null) continue;
+                if (a == null || b == null || a with { FileId = null } != b with { FileId = null })
+                    rows.Add(new(a?.RelativePath ?? b!.RelativePath, a, b));
+            }
+            rows.Sort(static (a, b) => string.CompareOrdinal(a.RelativePath, b.RelativePath));
+            return rows;
+        }
         var before = Load(from).Tree();
         var after = Load(to).Tree();
         return before.Compare(after, includeSnapshotOnly);

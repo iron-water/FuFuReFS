@@ -65,7 +65,7 @@ public sealed partial class SnapshotStore
 
     // The caller holds the store collection lock and owns the moved directory. Compare live edits and
     // branch edits against the SAME fork baseline. Do not restore the old head only to overwrite it again.
-    internal bool ReconcileRecycled(string root, RecycleProof proof, GenerationId head, double ratio,
+    internal bool ReconcileRecycled(string root, RecycleProof proof, GenerationId head, double ratio, double byteRatio,
         bool idle, CancellationToken ct, out RecycleWork work)
     {
         work = default;
@@ -129,7 +129,12 @@ public sealed partial class SnapshotStore
             if (desired != null) add.Set(desired.Path, desired);
             else if (old != null) rebound.Add(name, null);
         }
-        if (remove.Ambiguous || headWork > Math.Max(1, total) * ratio) return false;
+        if (remove.Ambiguous) return false;
+        // The entry ratio counts entries; the byte budget lets a tree with one dominant file repair a handful of
+        // tiny ones instead of cloning the whole tree again. Both are admission checks for a repair that still
+        // verifies every identity, journal window and replacement payload below.
+        if (!WarmRepairBudget.InPlace(headWork, Math.Max(1, total), remove.Bytes + add.Bytes, index.Bytes, ratio, byteRatio,
+            out bool relaxed)) return false;
         // Rebuilding every payload, with a second read of every replacement, retains no useful file
         // work. Prefer normal deletion over creating another entire large tree just to keep it idle.
         if (index.FileCount >= 256 && remove.FileCount >= index.FileCount && add.FileCount >= index.FileCount) return false;
@@ -137,7 +142,7 @@ public sealed partial class SnapshotStore
             horizon = RepairPrivate(root, proof, remove, add, attributes, rebound, horizon, ct);
         ct.ThrowIfCancellationRequested();
         proof.Commit(tip, horizon, rebound, ct);
-        work = new(add.FileCount, remove.FileCount, index.FileCount - add.FileCount, scanned);
+        work = new(add.FileCount, remove.FileCount, index.FileCount - add.FileCount, scanned, relaxed ? 1 : 0);
         return true;
     }
 

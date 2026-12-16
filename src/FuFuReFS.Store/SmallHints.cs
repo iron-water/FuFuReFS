@@ -32,7 +32,7 @@ public sealed partial class SnapshotStore
             ReadOnlySpan<byte> body = buffer.AsSpan(HintHeader);
             if (!buffer.AsSpan(0, 4).SequenceEqual(HintMagic) ||
                 !SHA256.HashData(body).AsSpan().SequenceEqual(buffer.AsSpan(4, 32))) return;
-            while (!body.IsEmpty && smallOwners.Count < Options.SharedSmallFileEntries)
+            while (!body.IsEmpty && smallOwners.Count < Options.OwnerCapacity)
             {
                 ct.ThrowIfCancellationRequested();
                 if (body.Length < HintRecord) throw new InvalidDataException();

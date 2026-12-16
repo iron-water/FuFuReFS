@@ -60,7 +60,7 @@ public sealed partial class SnapshotStore
                 {
                     case ChangeSet.Kind.CreateDirectory:
                         if (item != null) throw new IOException("Destination exists: " + path);
-                        Set(path, new(new(path, EntryKind.Directory), null, FileAttributes.Directory, EntryPolicy.Track));
+                        Set(path, new(new(path, EntryKind.Directory), null, FileAttributes.Directory, EntryPolicy.Track) { LogicalId = Guid.NewGuid() });
                         break;
                     case ChangeSet.Kind.Write:
                     case ChangeSet.Kind.ReplaceRange:
@@ -84,7 +84,7 @@ public sealed partial class SnapshotStore
                 if (current == previous) return true;
                 // Returning an unmodified name to its origin also restores the original identity.
                 if (current == null || previous == null || current.Owner != previous.Owner ||
-                    current.SourcePath != previous.SourcePath || !current.Same(previous)) return false;
+                    current.Identity != previous.Identity || current.SourcePath != previous.SourcePath || !current.Same(previous)) return false;
                 items.Set(path, previous);
                 return true;
             });
@@ -105,7 +105,7 @@ public sealed partial class SnapshotStore
                     store.VerifyOwner(old!, null, ct);
                     return;
                 }
-                Set(path, restored with { Entry = restored.Entry with { FileId = null } });
+                Set(path, restored with { Entry = restored.Entry with { FileId = null }, LogicalId = old?.Identity ?? Guid.NewGuid() });
                 return;
             }
             Piece content = new(0, op.Input?.Length ?? op.Bytes!.LongLength, op.Bytes, op.Input);
@@ -150,7 +150,7 @@ public sealed partial class SnapshotStore
             var entry = new TreeEntry(path, EntryKind.File, length, DateTime.UtcNow.Ticks, Mode: mode);
             var attributes = old == null ? (OperatingSystem.IsWindows() ? FileAttributes.Archive : FileAttributes.Normal)
                 : old.Attributes & PortableFlags;
-            Set(path, new(entry, id, attributes, EntryPolicy.Track), recipe);
+            Set(path, new(entry, id, attributes, EntryPolicy.Track) { LogicalId = old?.Identity ?? Guid.NewGuid() }, recipe);
         }
 
         private void ChangeNames(ChangeSet.Operation op, Item root)
@@ -192,6 +192,7 @@ public sealed partial class SnapshotStore
                     string path = dest + item.Path[root.Path.Length..];
                     if (Check(path) != null) throw new IOException("Destination exists: " + path);
                     var copy = item with { Entry = item.Entry with { RelativePath = path, FileId = null },
+                        LogicalId = op.Kind == ChangeSet.Kind.Copy ? Guid.NewGuid() : item.Identity,
                         OwnerPath = item.Owner == null || item.Owner == id || item.SourcePath == path ? null : item.SourcePath };
                     Set(path, copy, recipes.GetValueOrDefault(item.Path));
                 }
@@ -251,6 +252,13 @@ public sealed partial class SnapshotStore
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
                 }
             }
+            if (store.Options.ShareWholeFiles && owners.Count != 0)
+            {
+                var positions = owners.Values.ToArray();
+                var payloads = positions.Select(i => results[i]).ToList();
+                store.ShareSmallFiles(Path.Combine(stage, "files"), id, payloads, ct, staged: true);
+                for (int i = 0; i < positions.Length; i++) results[positions[i]] = payloads[i];
+            }
             foreach (var (path, recipe) in recipes)
             {
                 ct.ThrowIfCancellationRequested();
@@ -258,7 +266,8 @@ public sealed partial class SnapshotStore
                 var item = items.Get(path)!;
                 items.Set(item.Path, item.Path == owner.Path ? owner : item with
                 {
-                    Entry = item.Entry with { Sha256 = owner.Entry.Sha256 }, OwnerPath = owner.Path
+                    Entry = item.Entry with { Sha256 = owner.Entry.Sha256 }, Owner = owner.Owner,
+                    OwnerPath = item.Path == owner.SourcePath ? null : owner.SourcePath
                 });
             }
         }
@@ -283,13 +292,13 @@ public sealed partial class SnapshotStore
             ManifestStamp[] proof = tip.Depth == 0 ? [new(id, digest)] : [new(id, digest), .. basis.Proof!];
             var table = items.ForCache(limit, tip);
             var tree = new Lazy<TreeManifest>(() => new(table.Values.Select(x => x.Entry).ToArray(), true, deferTreeHash: true));
-            return new(proof, tip.Depth == 0 ? tip : null, new(table, tree, files, (long)bytes,
+            return new(proof, CacheableTip(tip, limit), new(table, tree, files, (long)bytes,
                 tip.Depth, tip.PolicyVersion, proof, tip.LogicalParents, basis.SharedOrigin(table)));
         }
     }
 
     internal PublishResult CommitChanges(string branch, GenerationId expected, List<ChangeSet.Operation> operations,
-        CancellationToken ct, bool guarded = false)
+        CancellationToken ct, bool guarded = false, CommitMetadata? metadata = null)
     {
         using var access = Enter(ct);
         var observed = Head(branch);
@@ -305,14 +314,14 @@ public sealed partial class SnapshotStore
                 basis = ReadSnapshot(observed, ct);
                 if (!PathsUnchanged(original, basis, operations, ct)) return new(false, observed);
             }
-            var result = CommitAgainst(branch, observed, basis, operations, ct);
+            var result = CommitAgainst(branch, observed, basis, operations, ct, metadata);
             if (result.Published || !guarded || retry == 3) return result;
             observed = result.Head; // Always compare with the original expectation, not the preceding attempt.
         }
     }
 
     private PublishResult CommitAgainst(string branch, GenerationId expected, ReadState basis,
-        List<ChangeSet.Operation> operations, CancellationToken ct)
+        List<ChangeSet.Operation> operations, CancellationToken ct, CommitMetadata? metadata = null)
     {
         if (basis.PolicyVersion != Options.PolicyVersion) throw new InvalidOperationException("Path policy changed. Recapture the tree first.");
         var id = GenerationId.New();
@@ -322,7 +331,15 @@ public sealed partial class SnapshotStore
         if (changed)
         {
             Revision? tip = null;
-            var digest = Stage(id, stage => tip = plan.Build(stage, expected), ct);
+            // Build itself is untouched: the metadata rides on the revision handed to the manifest writer,
+            // and tip carries it too so the cached read view matches the manifest on disk.
+            var digest = Stage(id, stage =>
+            {
+                var built = plan.Build(stage, expected);
+                tip = metadata == null ? built : built with { Commit = metadata };
+                return tip;
+            }, ct);
+            if (Options.ShareWholeFiles) RememberSmallFiles(id, [.. tip!.Updates], ct);
             next = plan.Snapshot(tip!, digest!);
         }
 
