@@ -90,6 +90,7 @@ internal static class Program
 
     private static async Task<int> RunAsync(string root, int files, int rounds)
     {
+        var options = StoreStress.Configure("STORE_SCALE_WORKERS", out _);
         var caps = ReFS.Probe(root);
         string fs = caps.FileSystem ?? "unknown";
         string changed = Workload.RelativeName(files / 2);
@@ -114,7 +115,7 @@ internal static class Program
             GC.Collect(2, GCCollectionMode.Forced, true, true);
             GC.WaitForPendingFinalizers();
             GC.Collect(2, GCCollectionMode.Forced, true, true);
-            var row = await Workload.RunAsync(round, root, source, sourceRoot, meta);
+            var row = await Workload.RunAsync(round, root, source, sourceRoot, meta, options);
             if (digest == null) digest = row.ContentDigest;
             else if (digest != row.ContentDigest) throw new InvalidDataException("Rounds disagree on the expected content digest.");
             rows.Add(row);

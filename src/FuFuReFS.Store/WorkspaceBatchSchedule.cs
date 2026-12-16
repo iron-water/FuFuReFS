@@ -12,12 +12,14 @@ internal sealed class WorkspaceBatchScheduler : IDisposable
     private const int DefaultMaximum = 16;
     private readonly Process process = Process.GetCurrentProcess();
     private readonly int maximum;
+    private readonly bool adaptive;
     private int width;
 
-    internal WorkspaceBatchScheduler(int maxParallelism, int items)
+    internal WorkspaceBatchScheduler(int maxParallelism, int items, bool adaptive)
     {
+        this.adaptive = adaptive;
         maximum = maxParallelism > 0 ? maxParallelism : Math.Clamp(Environment.ProcessorCount * 2, 2, DefaultMaximum);
-        int start = Math.Clamp(Environment.ProcessorCount, 1, maximum);
+        int start = adaptive ? Math.Clamp(Environment.ProcessorCount, 1, maximum) : maximum;
         width = items > 0 ? Math.Min(start, items) : start;
     }
 
@@ -46,7 +48,7 @@ internal sealed class WorkspaceBatchScheduler : IDisposable
     internal void Observe(List<int> widths, int slots, int completed, TimeSpan wall, TimeSpan cpu)
     {
         widths.Add(slots);
-        if (slots < Width || completed > 0 && wall.TotalMilliseconds < 16) return;
+        if (!adaptive || slots < Width || completed > 0 && wall.TotalMilliseconds < 16) return;
         double utilization = cpu.TotalSeconds / Math.Max(1e-4, wall.TotalSeconds * Environment.ProcessorCount);
         int next;
         if (completed == 0) next = Math.Max(1, slots / 2);

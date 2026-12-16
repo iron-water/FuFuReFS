@@ -494,6 +494,13 @@ public sealed partial class WarmPool : IDisposable, IAsyncDisposable
                 materialized = true;
                 cancellationToken.ThrowIfCancellationRequested();
                 var entry = new WarmEntry(path, head, index, tracking, Epoch: NextEpoch());
+                if (registered && tracking != null && index.LinkCount == 0)
+                {
+                    // A registered pool already uses this handoff for repaired leases. Moving a tree
+                    // with internal links can change its entries, so retain full delivery checks there.
+                    try { entry = entry with { Tracking = null, Recycled = store.PrepareIdle(path, tracking, cancellationToken) }; }
+                    catch (Exception ex) when (ReFS.JournalUnavailable(ex)) { break; }
+                }
                 var latest = store.Head(branch);
                 if (latest != head)
                 {

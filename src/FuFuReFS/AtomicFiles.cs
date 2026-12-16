@@ -6,7 +6,7 @@ internal static class AtomicFiles
     private const int LockRetryMilliseconds = 50;
 
     /// <summary>Writes <paramref name="target"/> through a random sibling temp file so readers only ever see complete content.</summary>
-    internal static void Write(string target, Action<Stream> write, bool overwrite = true)
+    internal static void Write(string target, Action<Stream> write, bool overwrite = true, Action<string, string>? publish = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(target);
         ArgumentNullException.ThrowIfNull(write);
@@ -23,7 +23,8 @@ internal static class AtomicFiles
                 write(stream);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temp, full, overwrite);
+            if (publish == null) File.Move(temp, full, overwrite);
+            else publish(temp, full);
             created = false;
         }
         catch

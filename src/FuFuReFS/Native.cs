@@ -141,7 +141,11 @@ internal static unsafe class Native
             const uint caseInsensitive = 0x40, dontReparse = 0x1000;
             const uint directoryOnly = 1, sequential = 4, synchronous = 0x20, nonDirectory = 0x40;
             const uint open = 1, createNew = 2, openIf = 3;
-            string name = string.Concat(@"\??\", longPath.AsSpan(4));
+            // The kernel consumes a counted name synchronously. Avoid a second managed path per open
+            // without letting exceptionally deep paths determine stack usage.
+            Span<char> name = longPath.Length <= 512 ? stackalloc char[longPath.Length] : new char[longPath.Length];
+            longPath.AsSpan().CopyTo(name);
+            name[1] = '?'; // extended Win32 prefix -> NT object path
             fixed (char* ptr = name)
             {
                 ushort bytes = checked((ushort)(name.Length * 2));

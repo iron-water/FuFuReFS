@@ -11,6 +11,8 @@ string root = Directory.CreateDirectory(Path.Combine(parent, "ff-history-" + Gui
 try
 {
     EngineChecks.Run(Path.Combine(root, "engine"));
+    CompactConcurrencyChecks.Run(Path.Combine(root, "compact-concurrency"));
+    PageIntegrityChecks.Run(Path.Combine(root, "page-integrity"));
     MergePolicyChecks.Run(Path.Combine(root, "policy-merge"));
     MergeSessionChecks.Run(Path.Combine(root, "merge-session"));
     UnifiedPatchChecks.Run(Path.Combine(root, "patch"), args.Length > 0);

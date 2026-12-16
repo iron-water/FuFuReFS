@@ -13,8 +13,20 @@ internal static class BatchCaptureChecks
         string source = Path.Combine(caseRoot, "source");
         var samples = Fixture(source);
         long total = samples.Sum(s => (long)s.Bytes.Length);
-        bool clone = ReFS.Probe(source).SupportsBlockCloning;
-        if (native) Check(clone, "expected a block-clone-capable volume");
+        // One independent clone in a scratch directory on this volume decides what an Auto store can
+        // report: Windows ReFS duplicates aligned ranges and copies the tail, Linux FICLONE and macOS
+        // clonefile share the whole file, any other volume copies every byte. Files at or above the clone
+        // threshold clone; smaller and empty files are copied bytewise on every platform.
+        var volume = CloneVolume.Probe(caseRoot);
+        if (native) Check(volume.Native, "expected a clone-capable volume");
+        long autoCloned = 0, autoCopied = 0;
+        foreach (var sample in samples)
+        {
+            var part = volume.Expect(sample.Bytes.Length);
+            autoCloned += part.Cloned;
+            autoCopied += part.Copied;
+        }
+        Check(autoCloned + autoCopied == total, "clone and copy split covers every fixture byte");
         var serialProbe = new PolicyProbe();
         var autoProbe = new PolicyProbe();
         var serial = SnapshotStore.Open(Path.Combine(caseRoot, "serial"), Options(1, CloneMode.PhysicalCopy, serialProbe.Invoke));
@@ -31,8 +43,9 @@ internal static class BatchCaptureChecks
         Check(serialInit[StorePhase.Scan].HashedBytes == total && physical.HashedBytes == total &&
             physical.ClonedBytes == 0 && physical.CopiedBytes == total, "physical scan and staged verification");
         Check(autoInit[StorePhase.Scan].HashedBytes == total && automatic.HashedBytes == total &&
-            automatic.ClonedBytes + automatic.CopiedBytes == total && (automatic.ClonedBytes > 0) == clone,
-            "four Auto workers account for every byte");
+            automatic.ClonedBytes == autoCloned && automatic.CopiedBytes == autoCopied &&
+            automatic.ClonedBytes + automatic.CopiedBytes == total,
+            $"four Auto workers account for every byte (whole file={volume.WholeFile}): {automatic}");
         Check(autoInit[StorePhase.Scan].ParallelWorkerTime >= autoInit[StorePhase.Scan].HashTime &&
             autoInit[StorePhase.Scan].ParallelWorkerTime > TimeSpan.Zero, "hash worker timings are reduced once");
         var serialTree = serial.Manifest(serialSeed);
@@ -45,8 +58,15 @@ internal static class BatchCaptureChecks
         using var autoWork = auto.Fork("main", Path.Combine(caseRoot, "auto-work"));
         serial.TakeTimings();
         auto.TakeTimings();
-        long staged = Edit(serialWork.Root);
-        Check(staged == Edit(autoWork.Root), "both workspaces receive the same edits");
+        long[] stagedFiles = Edit(serialWork.Root);
+        Check(stagedFiles.AsSpan().SequenceEqual(Edit(autoWork.Root)), "both workspaces receive the same edits");
+        long staged = stagedFiles.Sum(), stagedCloned = 0, stagedCopied = 0;
+        foreach (var length in stagedFiles)
+        {
+            var part = volume.Expect(length);
+            stagedCloned += part.Cloned;
+            stagedCopied += part.Copied;
+        }
         var serialStep = serialWork.Checkpoint();
         var serialPhases = Phases(serial);
         var autoStep = autoWork.Checkpoint();
@@ -59,8 +79,9 @@ internal static class BatchCaptureChecks
             "both scans rehash only the changed payload when a journal exists");
         var serialSave = serialPhases[StorePhase.Save];
         var autoSave = autoPhases[StorePhase.Save];
-        Check(serialSave.ClonedBytes == 0 && serialSave.CopiedBytes == staged && autoSave.ClonedBytes + autoSave.CopiedBytes == staged &&
-            serialSave.HashedBytes == staged && autoSave.HashedBytes == staged, "both checkpoints stage and verify changed payload");
+        Check(serialSave.ClonedBytes == 0 && serialSave.CopiedBytes == staged && autoSave.ClonedBytes == stagedCloned &&
+            autoSave.CopiedBytes == stagedCopied && serialSave.HashedBytes == staged && autoSave.HashedBytes == staged,
+            $"both checkpoints stage and verify changed payload (whole file={volume.WholeFile}): {autoSave}");
         Check((serialStep.Incremental || serialStep.ScannedDirectories == live.DirectoryCount + 1) &&
             (autoStep.Incremental || autoStep.ScannedDirectories == live.DirectoryCount + 1), "full scans include every directory");
         var serialStepTree = serial.Manifest(serialStep.Id);
@@ -154,18 +175,19 @@ internal static class BatchCaptureChecks
     }
 
     // The same three changes everywhere: one edited file, one addition and one deletion.
-    private static long Edit(string root)
+    // Returns the lengths of the two files the checkpoint has to stage.
+    private static long[] Edit(string root)
     {
         var replacement = new byte[97];
         Array.Fill(replacement, (byte)0x5a);
         string changed = Path.Combine(root, "small", "s01.txt"), added = Path.Combine(root, "small", "new.txt");
         File.WriteAllBytes(changed, replacement);
-        File.WriteAllText(added, "added");
+        File.WriteAllBytes(added, "added"u8);
         var stamp = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         File.SetLastWriteTimeUtc(changed, stamp);
         File.SetLastWriteTimeUtc(added, stamp);
         File.Delete(Path.Combine(root, "bulk", "b01.dat"));
-        return replacement.Length + 5;
+        return [replacement.Length, "added"u8.Length];
     }
 
     private static StoreOptions Options(int parallelism, CloneMode mode, Func<string, EntryPolicy> policy) =>

@@ -100,6 +100,10 @@ try {
 
 `Scan.hashed_bytes` 是扫描时实际哈希的文件内容。`Save.hashed_bytes` 是新写入暂存文件的复核量。`Apply` 单列替换前验证。`cloned_bytes`、`copied_bytes` 取自每次成功复制的回执，`reference_limit_fallbacks` 记录引用上限回退。`journal_records` 来自卷日志，包含工作区外记录。初次建库或目标身份不匹配导致的全扫也有原因记录。
 
+`PAIR_WORKERS` 留空沿用库默认值。设为正整数可指定每次复制的并行上限，同时提高线程池最小工作线程数，开启 USN 路径名，并将索引和日志扫描上限调至 `int.MaxValue`。`max` 专供本套受控输入，将复制上限设为 `int.MaxValue`、线程池下限提高至 256（受运行时上限约束），还开启整文件去重，将复制缓冲上限设为 `Array.MaxLength`、所有者条数设为 `int.MaxValue`、共享读取和预读预算设为 `long.MaxValue`。这些预算按需求使用。回执的 `pool_threads` 是采样时整个线程池的线程数，实际同一时刻执行复制的数量可能更少。比较 `max` 与数字档时应同时考虑去重和导入流水线的区别。
+
+设置 `PAIR_WORKERS` 后可指定 `PAIR_WARM=1`，每个完整工作区预先构建一个实体目录。`prime_ms` 已计入 `prep_ms`，`adopted` 记录是否命中，`release_ms` 计前台归还，`unmount_ms` 同时含回收池销毁。FR1 始终直接读取。报表 `profiles.csv` 单列这些值，汇总时同时看原整轮和加上准备的耗时。每个配置使用独立输出目录，恢复时沿用同一参数。单独复制驱动时还需复制 `benchmarks/StoreStress.cs`。
+
 `PAIR_READ_AHEAD_BYTES` 是单次直接 `Fork` 共享的同步预读字节上限，非负十进制整数，未设置或 `0` 表示关闭。只对已克隆至少 8 MiB 且整个文件能放入剩余预算的目标生效。文件间的选择顺序未指定。费用包含在打开中；配合 `PAIR_TIMINGS=1` 查看 `Apply.read_ahead_bytes`，该数不计入哈希或复制。续跑要求 `read_ahead_budget` 一致，历史缺失值按 0 处理。对照默认配置前清除该变量。
 
 `wall_ms` 是阶段调用的墙钟时间之和。`ReserveCopies`、`Preflight`、`CopyFiles` 嵌套在 `Apply` 内；单个大文件增量提交、带日志的首次批量导入时 `Save` 可能与 `Scan` 重叠（导入中的各批次和发布前日志复核分别计为 `Save` 调用），批量复制时 `Save` 也可能与 `PublishManifest` 的清单编码和刷盘重叠。不得把这些阶段直接加总。`parallel_worker_ms` 累加并行工作线程经过的时间，包含 I/O 等待，可能高于墙钟。`hash_ms` 与 `copy_ms` 已经包含在对应工作中，不重复相加。`PublishManifest` 计新一代清单写入与目录改名，分支头切换计在 `publish_ms`。重开验证和报表序列化均在外层计时结束后执行。

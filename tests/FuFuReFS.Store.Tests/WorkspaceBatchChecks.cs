@@ -390,6 +390,14 @@ internal static class WorkspaceBatchChecks
             Check(widths.Sum() >= 8, "the rounds together covered every item");
         }
 
+        using (var fixedWidth = store.BeginWorkspaceBatch(new() { Directory = work, Count = 7, BranchPrefix = "fixed",
+            MaxParallelism = 3, AdaptiveParallelism = false }))
+        {
+            var reports = Wait(fixedWidth.RunAsync());
+            Check(reports.All(r => r.AllCompleted && r.Widths.SequenceEqual(new[] { 3, 3, 1 })),
+                "fixed scheduling fills every round except the tail");
+        }
+
         using (var adaptive = store.BeginWorkspaceBatch(new() { Directory = work, Count = 3, BranchPrefix = "auto" }))
         {
             Check(adaptive.Width >= 1, "the default width is adaptive but positive");

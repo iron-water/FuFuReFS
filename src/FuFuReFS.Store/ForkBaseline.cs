@@ -211,19 +211,27 @@ internal sealed class ForkBaseline
         }
     }
 
+    private Revision Bind(byte[] ids, UsnCursor horizon)
+    {
+        if (!Index.BindIdentities(ids, rootId)) throw new InvalidDataException("Invalid fork identities.");
+        Index.PendingIds = ids;
+        return Basis with { RootId = rootId, Cursor = horizon, Fork = null };
+    }
+
+    // Warm builds can do the full directory walk while the tree is still private. The idle proof
+    // starts at the horizon frozen before that walk. Adoption must bridge it and write a fresh seed.
+    internal RecycleProof PrepareIdle(string path, int limit, CancellationToken ct, out int records)
+    {
+        var state = new Binding(path, true, Basis.Id, Basis.Id, rootId);
+        var ids = Verify(state, ct, out records, out var horizon);
+        return new(Bind(ids, horizon), Index, limit);
+    }
+
     internal Binding Complete(Binding state, CancellationToken ct, out int records, bool bindNow, out Revision? bound)
     {
         var ids = Verify(state, ct, out records, out var horizon);
         var seed = Encode(state, Basis.PolicyVersion, horizon, ids);
-        bound = null;
-        if (bindNow)
-        {
-            // Bind the exact bytes we just verified and encoded. The durable checksum + Base64 are
-            // for recovery, not a transport from this call back to the synchronous workspace.
-            if (!Index.BindIdentities(ids, rootId)) throw new InvalidDataException("Invalid fork identities.");
-            Index.PendingIds = ids;
-            bound = Basis with { RootId = rootId, Cursor = horizon, Fork = null };
-        }
+        bound = bindNow ? Bind(ids, horizon) : null;
         return state with { ForkSeed = seed, ForkJournalBytes = horizon.MaximumSize };
     }
 
@@ -269,6 +277,14 @@ internal sealed class ForkBaseline
 
 public sealed partial class SnapshotStore
 {
+    internal RecycleProof PrepareIdle(string path, ForkBaseline tracking, CancellationToken ct)
+    {
+        using var meter = Measure(StorePhase.BindFork);
+        var proof = tracking.PrepareIdle(path, Options.JournalScanLimit, ct, out int records);
+        if (meter != null) meter.JournalRecords = records;
+        return proof;
+    }
+
     internal Binding FinishFork(Binding state, ForkBaseline? fork, CancellationToken ct, out Revision? bound, bool bindNow = true)
     {
         bound = null;

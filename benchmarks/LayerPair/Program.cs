@@ -62,7 +62,9 @@ static bool Flag(string name, bool fallback = false) => Environment.GetEnvironme
     null or "" => fallback, "0" => false, "1" => true, _ => throw new ArgumentException($"{name} must be 0 or 1")
 };
 bool probeReads = Flag("PAIR_FR1_PROBE");
-var options = new StoreOptions { CollectTimings = Flag("PAIR_TIMINGS") || probeReads };
+var options = StoreStress.Configure("PAIR_WORKERS", out int workers) with { CollectTimings = Flag("PAIR_TIMINGS") || probeReads };
+bool warm = Flag("PAIR_WARM");
+if (warm && workers == 0) throw new ArgumentException("PAIR_WARM requires PAIR_WORKERS");
 if (!Flag("PAIR_READ_CACHE", true)) options = options with { ReadIndexCacheEntries = 0 };
 if (Environment.GetEnvironmentVariable("PAIR_READ_AHEAD_BYTES") is { Length: > 0 } setting)
 {
@@ -112,7 +114,7 @@ if (action is "init" or "init-extra")
     if (reopened.Head("main") != id || digest != expected) throw new InvalidDataException("Import changed bytes");
     Console.WriteLine(JsonSerializer.Serialize(new { group = selector, bootstrap_ms = Ms(t0, t1), init_ms = Ms(t1, t2),
         operation_ms = Ms(t0, t2), files = manifest.FileCount, entries = manifest.Entries.Count, bytes = manifest.LogicalBytes,
-        digest, verified = true, phases }, json));
+        digest, verified = true, phases, workers, pool_threads = ThreadPool.ThreadCount }, json));
     ReFS.DeleteDirectory(path);
     return 0;
 }
@@ -158,6 +160,7 @@ if (Environment.GetEnvironmentVariable("PAIR_COMPLETED") is { Length: > 0 } pref
         if (skip >= jobs.Length) throw new InvalidDataException("Completed rows exceed the plan");
         var wanted = jobs[skip++];
         if (!done.ok || !done.verified || done.read_ahead_budget != options.ForkReadAheadBytes ||
+            done.workers != workers || done.warm != warm ||
             done.Case != wanted.Case || done.Size != wanted.Size ||
             done.before != wanted.Before || done.after != wanted.After)
             throw new InvalidDataException("Completed rows do not match the plan");
@@ -170,7 +173,7 @@ foreach (var job in jobs)
 {
     string root = Directory.CreateDirectory(Path.Combine(parent, "row-" + Guid.NewGuid().ToString("N"))).FullName;
     var output = new Result(job.Case, job.Size) { phases = options.CollectTimings ? new PhaseLog() : null,
-        read_ahead_budget = options.ForkReadAheadBytes };
+        read_ahead_budget = options.ForkReadAheadBytes, workers = workers, warm = warm };
     try
     {
         string basePath = Path.Combine(root, "db"), tree = Path.Combine(inputs, job.Input);
@@ -178,6 +181,14 @@ foreach (var job in jobs)
         var store = SnapshotStore.Open(basePath, options);
         var seed = store.Initialize("main", tree);
         store.CreateBranch("lane", seed);
+        using var pool = warm && job.Case != "FR1" ? store.EnableWorkspaceReuse("lane") : null;
+        if (pool != null)
+        {
+            long prime = Stopwatch.GetTimestamp();
+            var built = pool.WarmAsync(1).AsTask().GetAwaiter().GetResult();
+            output.prime_ms = Since(prime);
+            if (built.Ready < 1) throw new IOException("No workspace ready after warmup");
+        }
         output.prep_ms = Since(start);
         output.phases?.Collect(store, "prep");
         GenerationId head = seed;
@@ -198,6 +209,7 @@ foreach (var job in jobs)
             start = Stopwatch.GetTimestamp();
             using var ws = store.Fork("lane", work);
             output.mount_ms = Since(start);
+            if (pool != null) output.adopted = pool.Snapshot().Adopted;
             output.phases?.Collect(store, "open");
             if (options.CollectTimings)
                 output.binding_bytes = new FileInfo(Directory.EnumerateFiles(Path.Combine(basePath, "workspaces"), "*.json").Single()).Length;
@@ -242,6 +254,8 @@ foreach (var job in jobs)
             }
             start = Stopwatch.GetTimestamp();
             ws.Destroy();
+            output.release_ms = Since(start);
+            pool?.Dispose(); // Include pool teardown in the total even when the workspace was recycled.
             output.unmount_ms = Since(start);
             if (Directory.Exists(work)) throw new IOException("Workspace survived destroy");
         }
@@ -263,6 +277,7 @@ foreach (var job in jobs)
         Console.Error.WriteLine($"{job.Case}/{job.Size} preserved {root}: {error}");
     }
     // Diagnostic results have their own envelope. They cannot enter the official pairing by accident.
+    output.pool_threads = ThreadPool.ThreadCount;
     Console.WriteLine(powershell || session ? JsonSerializer.Serialize(new { shell = powershell ? "pwsh" : "bash", session, result = output }, json)
         : JsonSerializer.Serialize(output, json));
     if (output.verified) ReFS.DeleteDirectory(root);
@@ -370,7 +385,7 @@ static ShellRun RunShell(string bash, string cwd, string command, double budget,
         RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = !ProcessJob.CanShareConsole,
         StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false) };
     var env = start.Environment;
-    foreach (var key in new[] { "PAIR_BASH", "PAIR_BASH_ENTRY", "PAIR_GIT_ROOT", "PAIR_READ_AHEAD_BYTES", "BASH_ENV", "ENV", "CDPATH",
+    foreach (var key in new[] { "PAIR_BASH", "PAIR_BASH_ENTRY", "PAIR_GIT_ROOT", "PAIR_WORKERS", "PAIR_WARM", "PAIR_READ_AHEAD_BYTES", "BASH_ENV", "ENV", "CDPATH",
         "SHELLOPTS", "BASHOPTS", "MSYS2_ARG_CONV_EXCL" })
         env.Remove(key);
     foreach (var key in env.Keys.Where(k => k.StartsWith("BASH_FUNC_", StringComparison.OrdinalIgnoreCase)).ToArray())
@@ -419,6 +434,12 @@ sealed record Result(string Case, string Size)
     public bool ok { get; set; }
     public bool verified { get; set; }
     public string? reason { get; set; }
+    public int workers { get; set; }
+    public int pool_threads { get; set; }
+    public bool warm { get; set; }
+    public double prime_ms { get; set; }
+    public long adopted { get; set; }
+    public double release_ms { get; set; }
     public double prep_ms { get; set; }
     public double? mount_ms { get; set; }
     public double? exec_ms { get; set; }

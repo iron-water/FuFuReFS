@@ -16,20 +16,29 @@ public sealed partial class SnapshotStore
     internal (Revision Revision, DirectoryIndex Index) AcquireIndex(GenerationId id, bool forFork = false, CancellationToken ct = default)
     {
         if (forFork) EnsureAvailable(id);
-        (Revision Revision, DirectoryIndex Index, ManifestStamp[]? Proof)? candidate = null;
+        var candidate = TakeSpare(id, forFork);
+        if (candidate is { } cached && (!forFork || Matches(cached.Proof!, ct)))
+        {
+            if (forFork) _ = cached.Index.Tree();
+            return (cached.Revision, cached.Index);
+        }
+        if (forFork && Options.ReadIndexCacheEntries > 0) return LoadForkIndex(id, ct);
+        var index = LoadIndex(id, requireAvailable: false, out var revision);
+        return (revision, index);
+    }
+
+    // Transfer exclusive ownership under the lock. Manifest verification and tree validation run outside it.
+    private (Revision Revision, DirectoryIndex Index, ManifestStamp[]? Proof)? TakeSpare(GenerationId id, bool forFork)
+    {
         lock (spareGate)
         {
             if (spare is { } value && value.Revision.Id == id && (!forFork || value.Proof != null))
             {
-                candidate = value;
                 spare = null;
+                return value;
             }
+            return null;
         }
-        if (candidate is { } cached && (!forFork || Matches(cached.Proof!, ct)))
-            return (cached.Revision, cached.Index);
-        if (forFork && Options.ReadIndexCacheEntries > 0) return LoadForkIndex(id, ct);
-        var index = LoadIndex(id, requireAvailable: false, out var revision);
-        return (revision, index);
     }
 
     public Workspace Fork(string branch, string destination, CancellationToken ct = default) =>
@@ -226,6 +235,9 @@ public sealed partial class SnapshotStore
         {
             using var copyPhase = Measure(StorePhase.CopyFiles);
             var reads = streaming ? PlanSmallReads(copies, cluster, meter, ct) : null;
+            // Construct the extended prefix once per root. Each native open still walks the full path
+            // and rejects redirections, even if another thread replaced a parent between files.
+            var copyRoot = Native.LongPath(root);
             if (tracking != null && tracking.Index.FileCount > ForkBaseline.JournalBatch)
             {
                 for (int at = 0; at < copies.Length;)
@@ -245,7 +257,7 @@ public sealed partial class SnapshotStore
                     Owner: (GenerationId?)null, Prefix: string.Empty),
                 (i, _, worker) =>
                 {
-                    string file = Path.Combine(root, i.Path);
+                    string file = Path.Combine(copyRoot, i.Path);
                     long start = worker.Meter == null ? 0 : Stopwatch.GetTimestamp();
                     CloneReport report;
                     if (reads != null && reads.TryGetValue(new(i.Owner!.Value, i.SourcePath), out var read))
@@ -257,7 +269,7 @@ public sealed partial class SnapshotStore
                         {
                             if (worker.Owner != i.Owner)
                             {
-                                worker.Prefix = Path.Combine(Generation(i.Owner!.Value), "files");
+                                worker.Prefix = Native.LongPath(Path.Combine(Generation(i.Owner!.Value), "files"));
                                 worker.Owner = i.Owner;
                             }
                             source = Path.Combine(worker.Prefix, ReFS.CheckedRelative(i.SourcePath));

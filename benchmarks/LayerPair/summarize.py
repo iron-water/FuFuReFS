@@ -26,6 +26,30 @@ def write(path, rows, fields=None):
         table.writerows(rows)
 
 
+def profiles(imports, rows):
+    """Keep preparation and pool teardown visible, including warm misses and older cold runs."""
+    result = []
+    workers = rows[0].get('workers', 0)
+    warm = rows[0].get('warm', False)
+    require(type(workers) is int and 0 <= workers <= 2**31 - 1 and type(warm) is bool
+            and (not warm or workers > 0), 'Invalid worker or warm setting')
+    for row in imports + rows:
+        require(row.get('workers', 0) == workers, 'Mixed worker settings')
+    for row in rows:
+        require(row.get('warm', False) is warm, 'Mixed warm settings')
+        prime, adopted = row.get('prime_ms', 0), row.get('adopted', 0)
+        close = row.get('unmount_ms') or 0
+        release = row.get('release_ms', close)
+        require(0 <= prime <= row['prep_ms'] and 0 <= release <= close, 'Invalid pool timing')
+        require(type(adopted) is int and adopted in (0, 1), 'Invalid adoption count')
+        if not warm or row['case'] == 'FR1':
+            require(prime == adopted == 0, 'Unexpected warm activity')
+        result.append(dict(case=row['case'], size=row['size'], workers=workers, warm=warm,
+                           pool_threads=row.get('pool_threads'), read_ahead_budget=row.get('read_ahead_budget', 0),
+                           prime_ms=prime, adopted=adopted, release_ms=release, close_ms=close))
+    return result
+
+
 def imports(base, receipts):
     result = []
     for name in ('tiny1k', 'block1k', 'tiny10k'):
@@ -244,8 +268,9 @@ def main():
                     require(math.isclose(sum(c[field] for c in cycles), data[field]), f'W2 {field}')
     receipts = []
     native = imports(base, receipts)
+    settings = profiles(receipts, right)
     diagnostics(args.out, receipts + right)
-    for name, values in [('init', native), ('paired', rows), ('cycles', cycles), ('checks', checks)]:
+    for name, values in [('init', native), ('paired', rows), ('cycles', cycles), ('checks', checks), ('profiles', settings)]:
         write(args.out / f'{name}.csv', values)
     write_derived(args.out, args.out)
     for row in rows:

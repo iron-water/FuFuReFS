@@ -24,10 +24,19 @@ internal static class TimingChecks
         var fork = store.TakeTimings().ToDictionary(t => t.Phase);
         Check(fork[StorePhase.ReserveCopies].Calls == 1 && fork[StorePhase.CopyFiles].Calls == 1 &&
             fork[StorePhase.CopyFiles].WallTime <= fork[StorePhase.Apply].WallTime, "nested fork measurements");
+        // PhysicalCopy (no --refs) copies every byte on every volume. On a clone-capable volume the store
+        // follows the platform clone path: Windows ReFS duplicates complete aligned ranges and copies the
+        // tail, Linux FICLONE and macOS clonefile share the whole inode including the tail. The 3-byte file
+        // stays below the clone threshold either way and is copied bytewise.
+        var volume = native ? CloneVolume.Probe(root) : default(CloneVolume);
+        if (native) Check(volume.Native, "expected a clone-capable volume");
+        var big = volume.Expect(block + 7);
+        var small = volume.Expect(3);
+        long expectedCloned = big.Cloned + small.Cloned, expectedCopied = big.Copied + small.Copied;
         foreach (var phase in new[] { init[StorePhase.Save], fork[StorePhase.Apply] })
         {
-            Check(phase.ClonedBytes == (native ? block : 0) && phase.CopiedBytes == (native ? 10 : block + 10),
-                "aligned ranges and physical tails");
+            Check(phase.ClonedBytes == expectedCloned && phase.CopiedBytes == expectedCopied,
+                $"clone and copy accounting (native={native}, whole file={volume.WholeFile}): {phase}");
             Check(phase.ParallelWorkerTime >= phase.HashTime + phase.CopyTime, "worker time contains parallel file work");
         }
         File.WriteAllBytes(Path.Combine(ws.Root, "small"), [3, 2, 1]);
@@ -54,5 +63,47 @@ internal static class TimingChecks
     private static void Check(bool ok, string label)
     {
         if (!ok) throw new InvalidOperationException("Store timings: " + label);
+    }
+}
+
+/// <summary>
+/// How this volume splits the bytes of one copied file, measured by an independent clone in a scratch
+/// directory instead of assuming a platform default. Windows ReFS duplicates block-aligned ranges and
+/// copies the tail; Linux FICLONE and macOS clonefile share the whole inode; every other volume, and a
+/// clone the volume refuses, copies every byte. Shared by the batch capture checks.
+/// </summary>
+internal readonly record struct CloneVolume(bool Native, bool WholeFile, long Cluster)
+{
+    internal static CloneVolume Probe(string directory)
+    {
+        var caps = ReFS.Probe(directory);
+        if (!caps.SupportsBlockCloning || caps.ClusterBytes == 0) return default;
+        // The destination must share the source volume, so the probe lives inside the caller's directory.
+        string scratch = Path.Combine(directory, "clone-volume-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(scratch);
+        try
+        {
+            long length = checked((long)caps.ClusterBytes + 7);
+            string source = Path.Combine(scratch, "source"), destination = Path.Combine(scratch, "copy");
+            File.WriteAllBytes(source, new byte[length]);
+            CloneReport report;
+            try { report = ReFS.CloneFile(source, destination, new CloneOptions { Mode = CloneMode.RequireBlockClone }); }
+            catch (Exception e) when (e is NotSupportedException or IOException or UnauthorizedAccessException) { return default; }
+            bool blockwise = report.ClonedBytes == caps.ClusterBytes && report.CopiedBytes == 7;
+            bool wholeFile = report.ClonedBytes == length && report.CopiedBytes == 0;
+            if (report.Files != 1 || report.ClonedBytes + report.CopiedBytes != length || (!blockwise && !wholeFile))
+                throw new InvalidOperationException($"Unexpected clone split on {caps.FileSystem}: {report}");
+            return new(true, wholeFile, caps.ClusterBytes);
+        }
+        finally { ReFS.DeleteDirectory(scratch); }
+    }
+
+    // SnapshotStore clones a file at or above max(cluster, SmallFileBytes) and copies smaller or empty ones.
+    internal (long Cloned, long Copied) Expect(long length, long smallFileBytes = 0)
+    {
+        if (!Native || length <= 0 || length < Math.Max(Cluster, smallFileBytes)) return (0, length);
+        if (WholeFile) return (length, 0);
+        long aligned = length - length % Cluster;
+        return (aligned, length - aligned);
     }
 }

@@ -22,7 +22,25 @@ if str(_HERE) not in sys.path:  # the module sits beside this test, not on a pac
     sys.path.insert(0, str(_HERE))
 
 from derived import write_derived
-from summarize import diagnostics
+from summarize import diagnostics, profiles
+
+
+class ProfileTest(unittest.TestCase):
+    def test_profile_costs_and_mixed_receipts(self):
+        old = dict(case='T4', size='10k', prep_ms=200, unmount_ms=40)
+        self.assertEqual(profiles([{}], [old])[0]['release_ms'], 40)
+        warm = dict(old, warm=True, workers=128, prime_ms=150, adopted=1, release_ms=6)
+        row = profiles([dict(workers=128)], [warm])[0]
+        self.assertEqual((row['prime_ms'], row['release_ms'], row['close_ms']), (150, 6, 40))
+        for bad in [dict(warm, workers=64), dict(warm, warm=False), dict(warm, case='FR1'),
+                    dict(warm, prime_ms=201), dict(warm, release_ms=41), dict(warm, adopted=2)]:
+            with self.assertRaises(ValueError):
+                profiles([dict(workers=128)], [warm, bad])
+        with self.assertRaises(ValueError):
+            profiles([dict(workers=32)], [warm])
+        with self.assertRaises(ValueError):
+            profiles([], [warm, dict(old, workers=128)])
+        self.assertEqual(profiles([], [dict(warm, adopted=0)])[0]['adopted'], 0)
 
 _RESULTS = _HERE / 'results' / '2026-12-14'
 _TABLES = ('paired.csv', 'cycles.csv', 'init.csv')

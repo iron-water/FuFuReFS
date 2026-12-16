@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../StoreStress.cs" />
     <ProjectReference Include="../../src/FuFuReFS.Store/FuFuReFS.Store.csproj" />
   </ItemGroup>
 </Project>

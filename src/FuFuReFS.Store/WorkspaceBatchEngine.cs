@@ -28,8 +28,8 @@ namespace FuFuReFS.Store;
 /// <see cref="RunAsync"/> runs that sequence and always ends with a release.
 /// </para>
 /// <para>
-/// <b>Scheduling.</b> Each phase runs in rounds sized by an adaptive width: it widens while the rounds are waiting on
-/// storage and narrows when the processor is saturated. <see cref="WorkspaceBatchOptions.MaxParallelism"/> is the hard
+/// <b>Scheduling.</b> The default adaptive width grows when waiting on storage and shrinks under CPU pressure.
+/// Disable <see cref="WorkspaceBatchOptions.AdaptiveParallelism"/> to fill every full round. <see cref="WorkspaceBatchOptions.MaxParallelism"/> is the hard
 /// bound and every report records the width of every round.
 /// </para>
 /// <para>
@@ -64,7 +64,7 @@ public sealed partial class WorkspaceBatch : IDisposable, IAsyncDisposable
         Name = name;
         Directory = directory;
         Anchor = anchor;
-        scheduler = new WorkspaceBatchScheduler(options.MaxParallelism, items.Length);
+        scheduler = new WorkspaceBatchScheduler(options.MaxParallelism, items.Length, options.AdaptiveParallelism);
     }
 
     /// <summary>Identifier of this batch, also the name of its private child directory.</summary>

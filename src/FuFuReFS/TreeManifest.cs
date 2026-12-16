@@ -83,9 +83,9 @@ public sealed class TreeManifest
         {
             var path = ReFS.CheckedRelative(e.RelativePath);
             string parent = Path.GetDirectoryName(path)!;
-            if (path != e.RelativePath || !children.TryGetValue(parent, out var siblings) || !siblings.TryAdd(path, e) ||
-                !Enum.IsDefined(e.Kind) || e.Length < 0 || e.LastWriteUtcTicks < 0 || e.LastWriteUtcTicks > DateTime.MaxValue.Ticks)
+            if (path != e.RelativePath || !children.TryGetValue(parent, out var siblings) || !siblings.TryAdd(path, e))
                 throw new InvalidDataException("Invalid or duplicate entry: " + path);
+            ValidateMetadata(e, hashContents);
             if (e.Kind == EntryKind.Directory)
             {
                 DirectoryCount++;
@@ -93,17 +93,24 @@ public sealed class TreeManifest
             }
             else if (e.Kind == EntryKind.File) { FileCount++; LogicalBytes = checked(LogicalBytes + e.Length); }
             else LinkCount++;
-            if (e.Kind == EntryKind.File && hashContents && !ReFS.IsDigest(e.Sha256))
-                throw new InvalidDataException("Missing content hash: " + path);
-            if (e.Kind is EntryKind.FileLink or EntryKind.DirectoryLink or EntryKind.Junction)
-            {
-                if (string.IsNullOrEmpty(e.LinkTarget)) throw new InvalidDataException("Missing link target: " + path);
-                if (e.InternalAbsolute && e.LinkTarget != ".") ReFS.CheckedRelative(e.LinkTarget);
-            }
         }
         // Store reads require all validation above, but only comparisons and RootHash consume directory digests.
         hashes = new(BuildHashes);
         if (!deferTreeHash) _ = hashes.Value;
+    }
+
+    // A paged reader validates the same metadata without constructing the rest of the tree.
+    internal static void ValidateMetadata(TreeEntry e, bool hashContents)
+    {
+        if (!Enum.IsDefined(e.Kind) || e.Length < 0 || e.LastWriteUtcTicks < 0 || e.LastWriteUtcTicks > DateTime.MaxValue.Ticks)
+            throw new InvalidDataException("Invalid entry: " + e.RelativePath);
+        if (e.Kind == EntryKind.File && hashContents && !ReFS.IsDigest(e.Sha256))
+            throw new InvalidDataException("Missing content hash: " + e.RelativePath);
+        if (e.Kind is EntryKind.FileLink or EntryKind.DirectoryLink or EntryKind.Junction)
+        {
+            if (string.IsNullOrEmpty(e.LinkTarget)) throw new InvalidDataException("Missing link target: " + e.RelativePath);
+            if (e.InternalAbsolute && e.LinkTarget != ".") ReFS.CheckedRelative(e.LinkTarget);
+        }
     }
 
     private Dictionary<string, byte[]> BuildHashes()

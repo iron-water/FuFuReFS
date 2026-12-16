@@ -57,7 +57,7 @@ internal static class Workload
         }
     }
 
-    internal static async Task<Row> RunAsync(int round, string root, string source, string sourceRoot, Metadata meta)
+    internal static async Task<Row> RunAsync(int round, string root, string source, string sourceRoot, Metadata meta, StoreOptions options)
     {
         int files = meta.Files;
         int changedIndex = files / 2;
@@ -72,7 +72,7 @@ internal static class Workload
 
         // 1. Fresh store and initialization from the shared source tree.
         timer.Restart();
-        var store = SnapshotStore.Open(db);
+        var store = SnapshotStore.Open(db, options);
         var seed = store.Initialize("seed", source);
         double initMs = timer.Elapsed.TotalMilliseconds;
 

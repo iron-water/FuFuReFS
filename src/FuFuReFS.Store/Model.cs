@@ -246,8 +246,19 @@ public sealed partial class SnapshotStore
     {
         using var access = Enter();
         using var guard = LockBranch(branch, default);
+        EnsureAvailable(from);
         var chain = Options.ReadIndexCacheEntries == 0 ? null : new List<ManifestStamp>();
-        var index = LoadIndex(from, requireAvailable: true, out var revision, chain);
+        DirectoryIndex index;
+        Revision revision;
+        // The initial capture and earlier branch creation can leave an unbound, verified index.
+        // Recheck every manifest before reusing it, including after a concurrent history cut.
+        if (chain != null && TakeSpare(from, forFork: true) is { Proof: { } stamps } cached && Matches(stamps, default))
+        {
+            index = cached.Index;
+            revision = cached.Revision;
+            chain.AddRange(stamps);
+        }
+        else index = LoadIndex(from, requireAvailable: false, out revision, chain);
         var proof = RememberIndex(index, revision, chain, sharedWithWriter: true).Proof;
         Write(HeadPath(branch), new Pointer(branch, from), false);
         // A subsequent fork can verify the chain and take exclusive ownership of this mutable copy.
@@ -271,7 +282,10 @@ public sealed partial class SnapshotStore
         ct.ThrowIfCancellationRequested();
         Write(HeadPath(branch), new Pointer(branch, first.Revision.Id), false);
         RememberInitial(first.Revision, first.ManifestDigest);
-        ReleaseIndex(first.Revision, first.Index);
+        // A first import has a single storage manifest. Its digest authenticates exactly this index.
+        ManifestStamp[]? proof = Options.ReadIndexCacheEntries > 0 && first.Index.Items.Count <= Options.ReadIndexCacheEntries
+            ? [new(first.Revision.Id, first.ManifestDigest)] : null;
+        lock (spareGate) spare = (first.Revision, first.Index, proof);
         return first.Revision.Id;
     }
 }

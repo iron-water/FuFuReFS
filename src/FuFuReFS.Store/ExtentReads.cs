@@ -54,6 +54,18 @@ public sealed partial class ExtentStore
         return file;
     }
 
+    // Only the private compact overlay uses this path. Its caller already holds a pin against
+    // collection and every edit uses a fresh root ID. A concurrent Put can only add immutable
+    // objects, so a slow input stream need not block a reader of a previously committed ID.
+    internal void CopyDraft(CompactEntry item, Stream output, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        var (file, manifest) = Resolve(item.ExtentId!, ct);
+        if (file.Length != item.Length || file.Sha256 != item.Sha256)
+            throw new InvalidDataException("Compact extent binding mismatch.");
+        Copy(manifest, output, ct);
+    }
+
     private ExtentManifest ManifestOf(ExtentFile file, CancellationToken ct)
     {
         var manifest = LoadManifest(file.ManifestId, ct);

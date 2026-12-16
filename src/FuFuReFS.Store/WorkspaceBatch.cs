@@ -30,6 +30,10 @@ public sealed record WorkspaceBatchOptions
     /// <summary>Upper bound of items running at the same time. Zero lets the batch pick and adapt its own width.</summary>
     public int MaxParallelism { get; init; }
 
+    /// <summary>Adjust round width to measured CPU load. Disable to dispatch the configured maximum
+    /// in every full round. The scheduler and the OS still determine actual simultaneous execution.</summary>
+    public bool AdaptiveParallelism { get; init; } = true;
+
     /// <summary>Retire the batch branches together with the leases. A branch that no longer points at the batch head is kept.</summary>
     public bool DeleteBranches { get; init; } = true;
 

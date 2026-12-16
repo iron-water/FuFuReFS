@@ -41,6 +41,14 @@ public sealed partial class SnapshotStore
 /// <summary>Restartable, file-content-only overlay. Small batches are packed, large splices use CDC extents.
 /// Changes have their own CAS token; Publish additionally requires the exact base branch generation.
 /// No automatic publication, source pin, background process or hidden cleanup.</summary>
+/// <remarks>Concurrency: the draft pointer is replaced atomically and always opened with FileShare.Delete, so
+/// reading the latest committed draft takes no lock and never waits for a write, a publication or a collection.
+/// Object readers share one read gate, so they overlap each other and every writer, and a collection waits for
+/// them: no object a reader has resolved can be reclaimed underneath it. Writers and collections serialize on
+/// the mutation gate, which keeps the CAS single-winner and forbids double publication. The gates are lock
+/// files next to the draft, so all of this holds across processes too; a process of the previous release still
+/// shares the mutation gate, but its non-POSIX rename can fail cleanly while a reader holds the pointer open
+/// instead of ever exposing a partial draft.</remarks>
 public sealed class CompactWorkspace
 {
     private sealed record Draft(string Format, string Store, string Branch, GenerationId Basis, CompactEntry[] Changes);
@@ -52,11 +60,13 @@ public sealed class CompactWorkspace
     public string Branch { get; }
     public GenerationId Basis { get; }
     private string Pointer => Path.Combine(DirectoryPath, "draft");
-    private FileStream Lock(CancellationToken ct)
-    {
-        ReFS.NoLinks(DirectoryPath);
-        return AtomicFiles.Lock(Path.Combine(DirectoryPath, ".lock"), ct);
-    }
+
+    // The mutation gate excludes every other writer and every collection, in this process and in any other.
+    private IDisposable Lock(CancellationToken ct) => CompactLock.Mutation(DirectoryPath, ct);
+
+    // Readers share the read gate: any number of them overlap each other and the writers, and only a
+    // collection excludes them. Taken before the pack, extent and store gates, never after them.
+    private FileStream Reader(CancellationToken ct) => CompactLock.Open(DirectoryPath, CompactLock.Read, false, ct);
 
     internal CompactWorkspace(SnapshotStore store, string branch, GenerationId basis, string directory, CancellationToken ct)
     {
@@ -67,7 +77,8 @@ public sealed class CompactWorkspace
         using var gate = Lock(ct);
         if (!File.Exists(Pointer))
         {
-            if (Directory.EnumerateFileSystemEntries(directory).Any(p => Path.GetFileName(p) != ".lock"))
+            if (Directory.EnumerateFileSystemEntries(directory)
+                .Any(p => Path.GetFileName(p) is not (CompactLock.Draft or CompactLock.Read)))
                 throw new IOException("A compact workspace requires a private empty directory.");
             Save([], ct);
         }
@@ -76,34 +87,56 @@ public sealed class CompactWorkspace
         extents = new(Path.Combine(directory, "large"));
     }
 
+    /// <summary>Reads the latest committed draft. The pointer is a single atomically replaced file opened with
+    /// FileShare.Read | FileShare.Delete, so a reader sees one complete draft and never waits for a running
+    /// write, publication or collection.</summary>
     public CompactHead Head(CancellationToken ct = default)
     {
-        using var gate = Lock(ct);
+        ct.ThrowIfCancellationRequested();
         return Load();
     }
 
+    // Every damage of the draft itself is reported as InvalidDataException: a short file, a checksum that does
+    // not match its body, a body that is not the draft JSON, a foreign binding and a malformed record.
     private CompactHead Load(string? expected = null)
     {
         ReFS.NoLinks(Pointer);
-        using var file = File.OpenRead(Pointer);
-        Span<byte> digest = stackalloc byte[32];
-        file.ReadExactly(digest);
-        if (!SHA256.HashData(file).AsSpan().SequenceEqual(digest)) throw new InvalidDataException("Invalid compact draft checksum.");
-        file.Position = 32;
-        var draft = JsonSerializer.Deserialize<Draft>(file);
+        string token;
+        Draft? draft;
+        try
+        {
+            using var file = new FileStream(Pointer, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            Span<byte> digest = stackalloc byte[32];
+            file.ReadExactly(digest);
+            if (!SHA256.HashData(file).AsSpan().SequenceEqual(digest)) throw new InvalidDataException("Invalid compact draft checksum.");
+            file.Position = 32;
+            draft = JsonSerializer.Deserialize<Draft>(file);
+            token = Convert.ToHexString(digest);
+        }
+        catch (EndOfStreamException e) { throw new InvalidDataException("Truncated compact draft.", e); }
+        catch (JsonException e) { throw new InvalidDataException("Damaged compact draft body.", e); }
         if (draft?.Format != Format || draft.Store != store.Root || draft.Branch != Branch || draft.Basis != Basis || draft.Changes == null)
             throw new InvalidDataException("Compact workspace belongs to a different store, branch or generation.");
         var names = new HashSet<string>(ReFS.PathComparer);
         foreach (var row in draft.Changes)
         {
-            if (row == null || SnapshotStore.ChangePath(row.Path) != row.Path || !names.Add(row.Path) || row.Length < 0 ||
-                !ReFS.IsDigest(row.Sha256) || (row.PackId == null) == (row.ExtentId == null) ||
-                row.PackId != null && !SmallPackStore.IsPackId(row.PackId) || row.ExtentId != null && !Guid.TryParseExact(row.ExtentId, "N", out _))
+            if (row == null || row.Length < 0 || !ReFS.IsDigest(row.Sha256) || !IsDraftPath(row.Path) ||
+                (row.PackId == null) == (row.ExtentId == null) ||
+                row.PackId != null && !SmallPackStore.IsPackId(row.PackId) ||
+                row.ExtentId != null && !Guid.TryParseExact(row.ExtentId, "N", out _) ||
+                !names.Add(row.Path))
                 throw new InvalidDataException("Invalid compact file record.");
         }
-        string token = Convert.ToHexString(digest);
         if (expected != null && expected != token) throw new InvalidOperationException("The compact draft changed.");
         return new(token, Array.AsReadOnly(draft.Changes));
+    }
+
+    // A stored path is already canonical, so a damaged record can never act as a lookup alias or an escape.
+    private static bool IsDraftPath(string? path)
+    {
+        if (path == null) return false;
+        try { return SnapshotStore.ChangePath(path) == path; }
+        catch (ArgumentException) { return false; }
     }
 
     private CompactHead Save(IEnumerable<CompactEntry> entries, CancellationToken ct)
@@ -112,7 +145,7 @@ public sealed class CompactWorkspace
         var data = JsonSerializer.SerializeToUtf8Bytes(new Draft(Format, store.Root, Branch, Basis, values));
         var digest = SHA256.HashData(data);
         ct.ThrowIfCancellationRequested();
-        AtomicFiles.Write(Pointer, file => { file.Write(digest); file.Write(data); });
+        AtomicFiles.Write(Pointer, file => { file.Write(digest); file.Write(data); }, publish: CompactPointer.Publish);
         return new(Convert.ToHexString(digest), Array.AsReadOnly(values));
     }
 
@@ -199,14 +232,14 @@ public sealed class CompactWorkspace
     }
     private void CopyExtent(CompactEntry item, Stream destination, CancellationToken ct)
     {
-        var file = extents.Get(item.ExtentId!, ct);
-        Check(item, file);
-        extents.CopyTo(file, destination, ct);
+        extents.CopyDraft(item, destination, ct);
     }
+    /// <summary>Copies one file from the committed draft, or from the base generation when the draft does not
+    /// mention it. Concurrent copies overlap: the copy holds the shared read gate and never the mutation gate.</summary>
     public void CopyTo(string path, Stream destination, CancellationToken ct = default)
     {
-        using var gate = Lock(ct);
         path = SnapshotStore.ChangePath(path);
+        using var reader = Reader(ct);
         var item = Load().Changes.FirstOrDefault(i => ReFS.PathComparer.Equals(i.Path, path));
         if (item == null)
         {
@@ -245,10 +278,12 @@ public sealed class CompactWorkspace
         return changes.Commit(ct);
     }
 
-    /// <summary>Remove only objects unreachable from this private overlay. No v2 payloads are touched.</summary>
+    /// <summary>Remove only objects unreachable from this private overlay. No v2 payloads are touched.
+    /// Collection holds both workspace gates, so it excludes every writer and every reader: a reader can never
+    /// lose the pack or extent it just resolved, and a write can never publish over a half-collected area.</summary>
     public (SmallPackCollection Packs, ExtentCollection Extents) Collect(CancellationToken ct = default)
     {
-        using var gate = Lock(ct);
+        using var gate = CompactLock.Mutation(DirectoryPath, ct, collect: true);
         var head = Load();
         return (packs.Collect(head.Changes.Select(x => x.PackId).OfType<string>(), ct),
             extents.Collect(head.Changes.Select(x => x.ExtentId).OfType<string>(), ct));

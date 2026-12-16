@@ -8,6 +8,7 @@ internal static class WorkspaceReuseChecks
         Scope(Path.Combine(root, "scope"), native);
         Fixed(Path.Combine(root, "fixed"), native);
         if (!native) return;
+        Primed(Path.Combine(root, "primed"));
         Frontier(Path.Combine(root, "frontier"));
         Windows(Path.Combine(root, "windows"));
         Namespace(Path.Combine(root, "namespace"));
@@ -133,6 +134,38 @@ internal static class WorkspaceReuseChecks
             "fixed cancellation after destructive boundary clears incomplete state");
         using var again = store.Fork("main", path);
         again.Destroy();
+    }
+
+    private static void Primed(string root)
+    {
+        var store = Setup(root, new() { CollectTimings = true });
+        using var pool = store.EnableWorkspaceReuse("main");
+        var ready = pool.WarmAsync(1).AsTask().GetAwaiter().GetResult();
+        Check(ready.Ready == 1 && store.TakeTimings().Any(t => t.Phase == StorePhase.BindFork && t.JournalRecords > 0),
+            "warmup verifies all newly created identities");
+        string dest = Path.Combine(root, "rent");
+        using (var ws = store.Fork("main", dest))
+        {
+            var phases = store.TakeTimings();
+            Check(pool.Snapshot().Adopted == 1 && phases.Any(t => t.Phase == StorePhase.BindRecycled) &&
+                !phases.Any(t => t.Phase == StorePhase.BindFork), "first warm rent bridges the idle journal window");
+            File.WriteAllText(Path.Combine(dest, "sub", "f0"), "edit-0");
+        }
+        using (var resumed = store.OpenWorkspace(dest))
+        {
+            Check(resumed.Checkpoint() is { Incremental: true, HashedFiles: 1, ChangedPaths: 1 },
+                "a primed rent persists a valid recovery seed");
+            resumed.Destroy();
+        }
+        Check(pool.WarmAsync(1).AsTask().GetAwaiter().GetResult().Ready == 1, "second prime succeeded");
+        var idle = Directory.EnumerateFiles(store.Root + ".warm", "f0", SearchOption.AllDirectories).Single();
+        var stamp = File.GetLastWriteTimeUtc(idle);
+        File.WriteAllText(idle, "fake-0");
+        File.SetLastWriteTimeUtc(idle, stamp);
+        using var next = store.Fork("main", Path.Combine(root, "rent2"));
+        Check(File.ReadAllText(Path.Combine(next.Root, "sub", "f0")) == "base-0" && pool.Snapshot().ColdRents == 1,
+            "an idle edit with restored metadata forces clean materialization");
+        next.Destroy();
     }
 
     private static void Frontier(string root)

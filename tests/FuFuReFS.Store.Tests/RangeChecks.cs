@@ -31,7 +31,12 @@ internal static class RangeChecks
             Array.Fill(value, (byte)13);
             Require(batch.Commit().Published, "publish");
             var save = db.TakeTimings().Single(t => t.Phase == StorePhase.Save);
-            long cloned = native ? (long)expectedBlocks * block : 0;
+            // A batch splices by staging a new payload in SnapshotStore.WriteRecipe, which duplicates
+            // aligned source spans on Windows only: ChangePayload.cs keeps the cluster at 0 elsewhere and
+            // Native.CloneRanges is FSCTL_DUPLICATE_EXTENTS_TO_FILE. FICLONE and clonefile share whole
+            // files and cannot rebuild a splice out of source slices plus literal bytes, so Linux and
+            // macOS write the staged payload bytewise even on a clone-capable volume.
+            long cloned = native && OperatingSystem.IsWindows() ? (long)expectedBlocks * block : 0;
             Require(save.ClonedBytes == cloned && save.CopiedBytes == expected.Length - cloned &&
                 save.HashedBytes == original.Length + expected.Length, $"byte accounting at offset {offset}: {save}");
             using var stream = SnapshotStore.Open(db.Root).OpenRead(view.Head, "final");
