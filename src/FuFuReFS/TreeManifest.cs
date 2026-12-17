@@ -63,6 +63,24 @@ public sealed class TreeManifest
         return selected;
     }
     public string RootHash => Convert.ToHexString(hashes.Value[""]);
+    internal Dictionary<string, byte[]> DirectoryHashes => hashes.Value;
+
+    internal static byte[] HashDirectory(IEnumerable<TreeEntry> ordinalSortedChildren, Func<string, byte[]> childDirHash)
+    {
+        using var h = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var encoded = new ArrayBufferWriter<byte>(512);
+        using var writer = new Utf8JsonWriter(encoded);
+        foreach (var item in ordinalSortedChildren)
+        {
+            encoded.ResetWrittenCount();
+            writer.Reset(encoded);
+            JsonSerializer.Serialize(writer, item.FileId == null ? item : item with { FileId = null });
+            writer.Flush();
+            h.AppendData(encoded.WrittenSpan);
+            if (item.Kind == EntryKind.Directory) h.AppendData(childDirHash(item.RelativePath));
+        }
+        return h.GetHashAndReset();
+    }
 
     internal TreeManifest(TreeEntry[] entries, bool hashContents) : this(entries, hashContents, deferTreeHash: false) { }
 
@@ -196,11 +214,46 @@ public static partial class ReFS
         return HashFile(file, ct, out bytesRead);
     }
 
-    internal static string HashFile(FileStream file, CancellationToken ct, out long bytesRead, int bufferBytes = 128 * 1024)
+    internal static string HashFile(FileStream file, CancellationToken ct, out long bytesRead, int bufferBytes = 128 * 1024, bool readAhead = true)
     {
         bytesRead = 0;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         ct.ThrowIfCancellationRequested();
+        // Overlap one sequential read-ahead buffer with SHA-256 on large files (>= 8 MiB) when not already
+        // overlapped by an outer parallel pipeline (such as TryPrepare).
+        // Strict byte order is preserved; the single background read always drains before returning buffers.
+        if (readAhead && bufferBytes >= 512 * 1024 && file.CanSeek && file.Length - file.Position >= 8L * 1024 * 1024)
+        {
+            var current = ArrayPool<byte>.Shared.Rent(bufferBytes);
+            var next = ArrayPool<byte>.Shared.Rent(bufferBytes);
+            Task<int>? pending = null;
+            try
+            {
+                int n = file.Read(current, 0, bufferBytes);
+                while (n > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var readTarget = next;
+                    pending = Task.Run(() => file.Read(readTarget, 0, bufferBytes));
+                    hash.AppendData(current, 0, n);
+                    bytesRead += n;
+                    n = pending.GetAwaiter().GetResult();
+                    pending = null;
+                    (current, next) = (next, current);
+                }
+                return Convert.ToHexString(hash.GetHashAndReset());
+            }
+            finally
+            {
+                if (pending != null)
+                {
+                    try { pending.GetAwaiter().GetResult(); }
+                    catch { }
+                }
+                ArrayPool<byte>.Shared.Return(current);
+                ArrayPool<byte>.Shared.Return(next);
+            }
+        }
         var buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
         try
         {

@@ -20,7 +20,7 @@ public sealed partial class Workspace
             fill?.CancelAndDrain();
             CheckIdentity();
             ReclaimReceipt result;
-            using (Store.Enter(ct)) result = Store.TryRetire(binding, ct);
+            using (Store.Enter(ct)) result = Store.TryRetire(binding, revision, index, ct);
             if (result.Queued) Dispose();
             else Destroy(ct);
             return result;
@@ -38,30 +38,38 @@ public sealed partial class SnapshotStore
 
     private FileStream Admission(CancellationToken ct) => AtomicFiles.Lock(PathIn("locks", "retire"), ct);
 
-    internal ReclaimReceipt TryRetire(Binding binding, CancellationToken ct) =>
-        TryRetireDirectory(binding.Root, binding.Identity!.Value, ct);
+    internal ReclaimReceipt TryRetire(Binding binding, Revision? revision, DirectoryIndex? index, CancellationToken ct) =>
+        TryRetireDirectory(binding.Root, binding.Identity!.Value, ct, revision, index);
 
     /// <summary>Queue any private store directory for the durable deferred deletion used by workspace
     /// destruction: the same admission limits, identity check, intent record, atomic rename and resumable
     /// sweep. Collection retires whole generations through it so a bounded call never waits for a recursive
     /// delete and an interruption always resumes from the recorded intent.</summary>
-    internal ReclaimReceipt TryRetireDirectory(string root, Guid identity, CancellationToken ct)
+    internal ReclaimReceipt TryRetireDirectory(string root, Guid identity, CancellationToken ct,
+        Revision? revision = null, DirectoryIndex? index = null)
     {
         if (Options.MaxPendingReclaims == 0 || Options.MaxPendingReclaimBytes == 0) return new(false, "disabled", 0);
         if (identity == Guid.Empty) return new(false, "identity-unavailable", 0);
-        long bytes = 0;
-        var dirs = new Stack<string>();
-        dirs.Push(root);
-        while (dirs.TryPop(out var dir))
+        if (!TryEstimateRetiredBytes(root, identity, revision, index, ct, out long bytes))
         {
-            ReFS.NoLinks(dir);
-            DirectoryIdentities.Visit(dir, file =>
+            bytes = 0;
+            var dirs = new Stack<string>();
+            dirs.Push(root);
+            while (dirs.TryPop(out var dir))
             {
-                if (file.Link) return;
-                if (file.Directory) dirs.Push(Path.Combine(dir, file.Name));
-                else bytes = checked(bytes + file.Length);
-            }, ct);
-            if (bytes > Options.MaxPendingReclaimBytes) return new(false, "byte-limit", bytes);
+                ReFS.NoLinks(dir);
+                DirectoryIdentities.Visit(dir, file =>
+                {
+                    if (file.Link) return;
+                    if (file.Directory) dirs.Push(Path.Combine(dir, file.Name));
+                    else bytes = checked(bytes + file.Length);
+                }, ct);
+                if (bytes > Options.MaxPendingReclaimBytes) return new(false, "byte-limit", bytes);
+            }
+        }
+        else if (bytes > Options.MaxPendingReclaimBytes)
+        {
+            return new(false, "byte-limit", bytes);
         }
         using var gate = Admission(ct);
         ReFS.PrivateDirectory(Trash);
@@ -91,6 +99,123 @@ public sealed partial class SnapshotStore
         FinishMove(target, intent);
         ScheduleSweep();
         return new(true, null, bytes);
+    }
+
+    // Computes exact logical bytes from the verified baseline + continuous USN window when provable.
+    // Any journal gap, directory structural mutation, link/reparse change, policy filter or identity
+    // mismatch returns false so the caller falls back to full DirectoryIdentities.Visit.
+    private bool TryEstimateRetiredBytes(string root, Guid rootId, Revision? revision, DirectoryIndex? index,
+        CancellationToken ct, out long bytes)
+    {
+        bytes = 0;
+        if (!OperatingSystem.IsWindows() || revision == null || index == null || rootId == Guid.Empty) return false;
+        if (index.Ambiguous || index.LinkCount != 0 ||
+            Options.Policy != null || revision.PolicyVersion != Options.PolicyVersion) return false;
+        var cursor = revision.Fork?.Cursor ?? revision.Cursor;
+        var boundRoot = revision.Fork?.RootId ?? revision.RootId;
+        if (cursor is not { } since || boundRoot != rootId) return false;
+
+        var dirtyFiles = new HashSet<string>(ReFS.PathComparer);
+        var rescanDirs = new HashSet<string>(ReFS.PathComparer);
+        bool fallback = false;
+        try
+        {
+            using var journal = new ChangeJournal(root);
+            ReFS.NoLinks(root);
+            if (Identity(root) != rootId) return false;
+            journal.Read(since, (c, _) =>
+            {
+                if (fallback) return;
+                string? parent = c.ParentId == rootId ? "" : index.Names.GetValueOrDefault(c.ParentId);
+                string? prior = index.Names.GetValueOrDefault(c.FileId);
+                if (prior == null && parent == null && c.FileId != rootId) return;
+                if ((c.Reason & (0x10000 | 0x100000)) != 0) { fallback = true; return; }
+                bool structural = (c.Reason & ChangeJournal.NamespaceChange) != 0;
+                if (c.FileId == rootId)
+                {
+                    if (structural) fallback = true;
+                    return;
+                }
+                bool isDir = c.Attributes.HasFlag(FileAttributes.Directory) ||
+                    prior != null && index.Items[prior].Entry.Kind == EntryKind.Directory;
+                if (isDir)
+                {
+                    if (structural || prior == null) fallback = true;
+                    return;
+                }
+                if (prior != null && !structural && ReFS.PathComparer.Equals(parent, Path.GetDirectoryName(prior)))
+                    dirtyFiles.Add(prior);
+                else
+                {
+                    if (parent != null) rescanDirs.Add(parent);
+                    if (prior != null) rescanDirs.Add(Path.GetDirectoryName(prior)!);
+                }
+                if (dirtyFiles.Count + rescanDirs.Count > 256) fallback = true;
+            }, ct, Options.JournalScanLimit);
+            if (fallback) return false;
+
+            ReFS.NoLinks(root);
+            if (Identity(root) != rootId) return false;
+
+            long total = index.Bytes;
+            if (rescanDirs.Count > 0) dirtyFiles.RemoveWhere(p => rescanDirs.Contains(Path.GetDirectoryName(p)!));
+            foreach (var dir in rescanDirs)
+            {
+                ct.ThrowIfCancellationRequested();
+                string fullDir = dir.Length == 0 ? root : Path.Combine(root, dir);
+                ReFS.NoLinks(fullDir);
+                Guid expectedId = dir.Length == 0 ? rootId : (index.Items[dir].Entry.FileId ?? Guid.Empty);
+                if (expectedId == Guid.Empty || Identity(fullDir) != expectedId) return false;
+                if (index.Children.TryGetValue(dir, out var oldChildren))
+                {
+                    foreach (var childPath in oldChildren)
+                        if (index.Items[childPath].Entry.Kind == EntryKind.File)
+                            total -= index.Items[childPath].Entry.Length;
+                }
+                bool unexpectedDir = false;
+                DirectoryIdentities.Visit(fullDir, entry =>
+                {
+                    if (unexpectedDir || entry.Link) return;
+                    if (entry.Directory)
+                    {
+                        string childRel = dir.Length == 0 ? entry.Name : Path.Combine(dir, entry.Name);
+                        if (!index.Items.TryGetValue(childRel, out var known) ||
+                            known.Entry.Kind != EntryKind.Directory || known.Entry.FileId != entry.Id)
+                            unexpectedDir = true;
+                        return;
+                    }
+                    total = checked(total + entry.Length);
+                }, ct);
+                if (unexpectedDir) return false;
+            }
+            var verifiedParents = new HashSet<string>(ReFS.PathComparer);
+            foreach (var rel in dirtyFiles)
+            {
+                ct.ThrowIfCancellationRequested();
+                string parentRel = Path.GetDirectoryName(rel)!;
+                if (verifiedParents.Add(parentRel))
+                {
+                    string parentFull = parentRel.Length == 0 ? root : Path.Combine(root, parentRel);
+                    ReFS.NoLinks(parentFull);
+                    Guid expectedParent = parentRel.Length == 0 ? rootId : (index.Items[parentRel].Entry.FileId ?? Guid.Empty);
+                    if (expectedParent == Guid.Empty || Identity(parentFull) != expectedParent) return false;
+                }
+                var known = index.Items[rel];
+                if (known.Entry.FileId is not Guid fileId) return false;
+                string fullFile = Path.Combine(root, rel);
+                using var handle = Native.OpenStoreFile(Native.LongPath(fullFile), create: false, out var flags);
+                if (flags.HasFlag(FileAttributes.Directory) || flags.HasFlag(FileAttributes.ReparsePoint) ||
+                    Native.TryFileIdentity(handle) != fileId) return false;
+                total = checked(total - known.Entry.Length + Native.GetFileSize(handle));
+            }
+            if (total < 0) return false;
+            bytes = total;
+            return true;
+        }
+        catch (Exception e) when (ReFS.JournalUnavailable(e) || e is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return false;
+        }
     }
 
     private static void CheckRetiredIdentity(string path, Intent intent)

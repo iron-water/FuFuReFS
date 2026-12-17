@@ -44,6 +44,38 @@ internal static class ReclaimChecks
         Directory.Delete(target);
         File.WriteAllText(target + ".pending", Intent(identity));
         Check((await reopened.DrainReclaimsAsync()).Count == 0 && !File.Exists(target + ".pending"), "aborted move recovery");
+
+        // USN scan-free admission & strict byte-limit enforcement across in-place growth, new file, and new subdir
+        var limitStore = SnapshotStore.Open(db, new() { MaxPendingReclaimBytes = 100 });
+        using (var w = limitStore.Fork(seed, work))
+        {
+            File.WriteAllBytes(Path.Combine(work, "file"), new byte[50]);
+            var r = w.DestroyDeferred();
+            Check(r.Queued && r.LogicalBytes == 50, "usn reclaim admission tracks modified file length exactly");
+        }
+        Check((await limitStore.DrainReclaimsAsync()).Count == 0, "drain after usn modified file");
+        using (var w = limitStore.Fork(seed, work))
+        {
+            File.WriteAllBytes(Path.Combine(work, "file"), new byte[120]);
+            var r = w.DestroyDeferred();
+            Check(!r.Queued && r.Reason == "byte-limit" && r.LogicalBytes == 120 && !Directory.Exists(work),
+                "usn reclaim admission enforces byte-limit on in-place growth");
+        }
+        using (var w = limitStore.Fork(seed, work))
+        {
+            File.WriteAllBytes(Path.Combine(work, "added.bin"), new byte[100]);
+            var r = w.DestroyDeferred();
+            Check(!r.Queued && r.Reason == "byte-limit" && r.LogicalBytes == 104 && !Directory.Exists(work),
+                "usn reclaim admission enforces byte-limit on new sibling file");
+        }
+        using (var w = limitStore.Fork(seed, work))
+        {
+            Directory.CreateDirectory(Path.Combine(work, "nested"));
+            File.WriteAllBytes(Path.Combine(work, "nested", "big.bin"), new byte[110]);
+            var r = w.DestroyDeferred();
+            Check(!r.Queued && r.Reason == "byte-limit" && r.LogicalBytes == 114 && !Directory.Exists(work),
+                "usn reclaim admission falls back to full scan on new subdirectory");
+        }
     }
 
     private static void Check(bool ok, string label)

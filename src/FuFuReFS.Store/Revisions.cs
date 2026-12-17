@@ -328,7 +328,7 @@ public sealed partial class SnapshotStore
     }
 
     private static string CopyAndHash(string root, string destination, Item item, ReFS.ManifestCopyWorker copier,
-        FileMeter? meter, CancellationToken ct)
+        FileMeter? meter, CancellationToken ct, bool readAhead = true)
     {
         ct.ThrowIfCancellationRequested();
         string source = Path.Combine(root, item.Path);
@@ -347,7 +347,7 @@ public sealed partial class SnapshotStore
             : item.Entry.Length is >= 0 and < SmallHashLimit ? null : new FileStream(handle, FileAccess.Read, 1);
         long bytes = item.Entry.Length;
         string digest = data == null ? ReFS.HashSmallPayload(handle!, (int)bytes, ct)
-            : ReFS.HashFile(data, ct, out bytes, HashBufferSize(report.ClonedBytes));
+            : ReFS.HashFile(data, ct, out bytes, HashBufferSize(item.Entry.Length), readAhead);
         meter?.Hashed(hashStart, bytes);
         if (bytes != item.Entry.Length)
             throw new IOException("File changed during checkpoint: " + item.Path);

@@ -2,20 +2,68 @@ namespace FuFuReFS.Store;
 
 public sealed partial class SnapshotStore
 {
-    // One private name table, sharing immutable records with the verified baseline. Only final payloads
+    private sealed class PageIndexFallbackException : Exception;
+
+    // One private name table, sharing immutable records with the verified baseline (or lazily backed by a
+    // verified PageRoot when committing sparse edits against an uncached generation). Only final payloads
     // are staged. A copy followed by an edit to either name cannot change the other's recipe.
-    private sealed class ChangePlan(SnapshotStore store, ReadState basis, GenerationId id, CancellationToken ct)
+    private sealed class ChangePlan
     {
-        private readonly SnapshotItems items = new(basis.Items);
+        private readonly SnapshotStore store;
+        private readonly ReadState? basis;
+        private readonly PageRoot? pagedRoot;
+        private readonly GenerationId id;
+        private readonly CancellationToken ct;
+        private readonly SnapshotItems? items;
+        private readonly Dictionary<string, Item?>? sparseOverlay;
+        private readonly Dictionary<int, Item[]>? leafCache;
         private readonly Dictionary<string, FileRecipe> recipes = new(ReFS.PathComparer);
         private readonly HashSet<string> touched = new(ReFS.PathComparer);
-        private long files = basis.FileCount;
-        private Int128 bytes = basis.Bytes;
+        private long files;
+        private Int128 bytes;
+
+        internal ChangePlan(SnapshotStore store, ReadState basis, GenerationId id, CancellationToken ct)
+        {
+            (this.store, this.basis, this.id, this.ct) = (store, basis, id, ct);
+            items = new(basis.Items);
+            files = basis.FileCount;
+            bytes = basis.Bytes;
+        }
+
+        internal ChangePlan(SnapshotStore store, PageRoot root, GenerationId id, CancellationToken ct)
+        {
+            (this.store, pagedRoot, this.id, this.ct) = (store, root, id, ct);
+            sparseOverlay = new(ReFS.PathComparer);
+            leafCache = [];
+            files = root.FileCount!.Value;
+            bytes = root.LogicalBytes!.Value;
+        }
+
+        private Item? GetBaseline(string path)
+        {
+            if (basis != null) return basis.Items.Get(path);
+            try
+            {
+                if (store.TryReadOneFromRoot(pagedRoot!, path, out var found, leafCache)) return found;
+            }
+            catch (Exception e) when (PageMiss(e)) { }
+            throw new PageIndexFallbackException();
+        }
+
+        private Item? GetCurrent(string path) =>
+            items != null ? items.Get(path)
+            : sparseOverlay!.TryGetValue(path, out var value) ? value : GetBaseline(path);
+
+        private void SetCurrent(string path, Item? value)
+        {
+            if (items != null) { items.Set(path, value); return; }
+            sparseOverlay![path] = value;
+        }
 
         private Item? Check(string path)
         {
             ct.ThrowIfCancellationRequested();
-            var item = items.Get(path);
+            var item = GetCurrent(path);
             if (store.PolicyOf(path) != EntryPolicy.Track || item is { Policy: not EntryPolicy.Track } ||
                 item?.Entry.SnapshotOnly == true) throw new IOException("Not a tracked path: " + path);
             if (item != null && (item.Path != path || item.Entry.Kind is not (EntryKind.Directory or EntryKind.File)))
@@ -34,14 +82,14 @@ public sealed partial class SnapshotStore
 
         private void Set(string path, Item? item, FileRecipe? recipe = null)
         {
-            if (items.Get(path) is { Entry.Kind: EntryKind.File } old)
+            if (GetCurrent(path) is { Entry.Kind: EntryKind.File } old)
             {
                 files--;
                 bytes -= old.Entry.Length;
             }
             recipes.Remove(path);
             touched.Add(path);
-            items.Set(path, item);
+            SetCurrent(path, item);
             if (item?.Entry.Kind != EntryKind.File) return;
             files++;
             bytes += item.Entry.Length;
@@ -79,13 +127,13 @@ public sealed partial class SnapshotStore
                 throw new NotSupportedException($"Change set exceeds configured limits ({files} files, {bytes} bytes).");
             touched.RemoveWhere(path =>
             {
-                var current = items.Get(path);
-                var previous = basis.Items.Get(path);
+                var current = GetCurrent(path);
+                var previous = GetBaseline(path);
                 if (current == previous) return true;
                 // Returning an unmodified name to its origin also restores the original identity.
                 if (current == null || previous == null || current.Owner != previous.Owner ||
                     current.Identity != previous.Identity || current.SourcePath != previous.SourcePath || !current.Same(previous)) return false;
-                items.Set(path, previous);
+                SetCurrent(path, previous);
                 return true;
             });
             return touched.Count != 0;
@@ -176,6 +224,7 @@ public sealed partial class SnapshotStore
             var subtree = new List<Item> { root };
             if (root.Entry.Kind == EntryKind.Directory)
             {
+                if (items == null) throw new PageIndexFallbackException();
                 foreach (var child in items.Values)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -212,7 +261,7 @@ public sealed partial class SnapshotStore
             foreach (var path in touched)
             {
                 ct.ThrowIfCancellationRequested();
-                if (items.Get(path) is not { } item) continue;
+                if (GetCurrent(path) is not { } item) continue;
                 ValidateItem(item);
                 if (recipes.TryGetValue(path, out var recipe))
                 {
@@ -263,8 +312,8 @@ public sealed partial class SnapshotStore
             {
                 ct.ThrowIfCancellationRequested();
                 var owner = results[owners[recipe]];
-                var item = items.Get(path)!;
-                items.Set(item.Path, item.Path == owner.Path ? owner : item with
+                var item = GetCurrent(path)!;
+                SetCurrent(item.Path, item.Path == owner.Path ? owner : item with
                 {
                     Entry = item.Entry with { Sha256 = owner.Entry.Sha256 }, Owner = owner.Owner,
                     OwnerPath = item.Path == owner.SourcePath ? null : owner.SourcePath
@@ -275,11 +324,12 @@ public sealed partial class SnapshotStore
         internal Revision Build(string stage, GenerationId parent)
         {
             SavePayloads(stage);
-            bool compact = basis.Depth >= store.Options.CompactEvery - 1;
-            IEnumerable<Item> updates = compact ? items.Values : touched.Select(items.Get).OfType<Item>();
-            return new(id, compact ? null : parent, compact ? 0 : basis.Depth + 1, null, null,
+            int basisDepth = basis?.Depth ?? pagedRoot!.Depth!.Value;
+            bool compact = basisDepth >= store.Options.CompactEvery - 1;
+            IEnumerable<Item> updates = compact ? items!.Values : touched.Select(GetCurrent).OfType<Item>();
+            return new(id, compact ? null : parent, compact ? 0 : basisDepth + 1, null, null,
                 store.Options.PolicyVersion, updates.OrderBy(i => i.Path, StringComparer.Ordinal).ToArray(),
-                compact ? [] : touched.Where(p => items.Get(p) == null).Order(StringComparer.Ordinal).ToArray(),
+                compact ? [] : touched.Where(p => GetCurrent(p) == null).Order(StringComparer.Ordinal).ToArray(),
                 [parent], DateTime.UtcNow);
         }
 
@@ -287,6 +337,7 @@ public sealed partial class SnapshotStore
         // private table was derived by validated operations; build the sorted tree only for a tree reader.
         internal ReadView? Snapshot(Revision tip, byte[] digest)
         {
+            if (basis == null || items == null) return null;
             int limit = store.Options.ReadIndexCacheEntries;
             if (limit == 0 || items.Count > limit || tip.Depth >= limit || tip.Depth != 0 && basis.Proof == null) return null;
             ManifestStamp[] proof = tip.Depth == 0 ? [new(id, digest)] : [new(id, digest), .. basis.Proof!];
@@ -297,6 +348,59 @@ public sealed partial class SnapshotStore
         }
     }
 
+    private bool HasCachedSnapshot(GenerationId id)
+    {
+        var view = readView;
+        if (view?.State is not { } tip) return false;
+        return view.Chain[0].Id == id || tip.Origin?.Proof is { } p && p[0].Id == id;
+    }
+
+    private bool TryCommitSparse(string branch, GenerationId expected, List<ChangeSet.Operation> operations,
+        CancellationToken ct, CommitMetadata? metadata, out PublishResult result)
+    {
+        result = default!;
+        if (!Options.UsePageIndex || HasCachedSnapshot(expected)) return false;
+        PageRoot? root;
+        try { root = TryRoot(expected, ct); }
+        catch (Exception e) when (PageMiss(e)) { return false; }
+        if (root is not { FileCount: not null, LogicalBytes: not null, Depth: { } depth, PolicyVersion: { } policy } ||
+            depth >= Options.CompactEvery - 1)
+            return false;
+        if (policy != Options.PolicyVersion) throw new InvalidOperationException("Path policy changed. Recapture the tree first.");
+        var id = GenerationId.New();
+        var plan = new ChangePlan(this, root, id, ct);
+        bool changed;
+        try { changed = plan.Prepare(operations); }
+        catch (PageIndexFallbackException) { return false; }
+        if (changed)
+        {
+            Revision? tip = null;
+            _ = Stage(id, stage =>
+            {
+                var built = plan.Build(stage, expected);
+                tip = metadata == null ? built : built with { Commit = metadata };
+                return tip;
+            }, ct);
+            if (Options.ShareWholeFiles) RememberSmallFiles(id, [.. tip!.Updates], ct);
+        }
+        using var guard = LockBranch(branch, ct);
+        var observed = Head(branch);
+        if (observed != expected)
+        {
+            result = new(false, observed);
+            return true;
+        }
+        ct.ThrowIfCancellationRequested();
+        if (!changed)
+        {
+            result = new(true, expected);
+            return true;
+        }
+        Write(HeadPath(branch), new Pointer(branch, id));
+        result = new(true, id);
+        return true;
+    }
+
     internal PublishResult CommitChanges(string branch, GenerationId expected, List<ChangeSet.Operation> operations,
         CancellationToken ct, bool guarded = false, CommitMetadata? metadata = null)
     {
@@ -304,6 +408,11 @@ public sealed partial class SnapshotStore
         var observed = Head(branch);
         if (!guarded && observed != expected) return new(false, observed);
         EnsureAvailable(expected);
+        if (observed == expected && TryCommitSparse(branch, expected, operations, ct, metadata, out var sparse))
+        {
+            if (sparse.Published || !guarded) return sparse;
+            observed = sparse.Head;
+        }
         var original = ReadSnapshot(expected, ct);
         for (int retry = 0; ; retry++)
         {

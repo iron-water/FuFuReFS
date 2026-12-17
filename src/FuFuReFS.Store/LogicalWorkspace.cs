@@ -10,7 +10,7 @@ public sealed partial class SnapshotStore
     public LogicalWorkspace CreateLogicalWorkspace(string branch, GenerationId from, CancellationToken ct = default)
     {
         using var access = Enter(ct);
-        _ = ReadItems(from, ct);
+        if (!TryValidateIndexedGeneration(from, ct)) _ = ReadItems(from, ct);
         using var guard = LockBranch(branch, ct);
         ct.ThrowIfCancellationRequested();
         Write(HeadPath(branch), new Pointer(branch, from), overwrite: false);

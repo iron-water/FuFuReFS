@@ -12,7 +12,9 @@ try
 {
     EngineChecks.Run(Path.Combine(root, "engine"));
     CompactConcurrencyChecks.Run(Path.Combine(root, "compact-concurrency"));
+    CompactStructureChecks.Run(Path.Combine(root, "compact-structure"));
     PageIntegrityChecks.Run(Path.Combine(root, "page-integrity"));
+    PagedQueryChecks.Run(Path.Combine(root, "paged-queries"));
     MergePolicyChecks.Run(Path.Combine(root, "policy-merge"));
     MergeSessionChecks.Run(Path.Combine(root, "merge-session"));
     UnifiedPatchChecks.Run(Path.Combine(root, "patch"), args.Length > 0);
@@ -28,7 +30,9 @@ try
     WorkspaceQueryChecks.Run(Path.Combine(root, "queries"));
     ConcurrentChangeChecks.Run(Path.Combine(root, "concurrent"));
     FileHistoryChecks.Run(Path.Combine(root, "file-history"));
+    BlameRenameChecks.Run(Path.Combine(root, "blame-rename"));
     StoreDiagnosticsChecks.Run(Path.Combine(root, "diagnostics"));
+    await CrashRecoveryChecks.Run(Path.Combine(root, "crash-recovery"), args.Length > 0);
     ChunkStoreChecks.Run(Path.Combine(root, "chunks"));
     LocalBackupChecks.Run(Path.Combine(root, "local-backup"));
     ChangeSetChecks.Run(Path.Combine(root, "changes"), args.Length > 0);

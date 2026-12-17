@@ -12,6 +12,7 @@ public sealed partial class LogicalWorkspace
     {
         EnsureQueryable();
         ct.ThrowIfCancellationRequested();
+        if (ExecutionRoot == null && store.TryPagedSnapshot(Head, Branch, ct) is { } paged) return paged;
         return CaptureSnapshot(CurrentManifest(ct));
     }
 
@@ -25,6 +26,21 @@ public sealed partial class LogicalWorkspace
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
         ct.ThrowIfCancellationRequested();
+        if (ExecutionRoot == null)
+        {
+            using var paged = store.TryPagedOpenFile(Head, Branch, path, null, null,
+                e => count > 0 && offset < e.Length, ct, out var pagedSnapshot, out var pagedEntry);
+            if (pagedEntry != null)
+            {
+                long pagedRemaining = Math.Max(0, pagedEntry.Length - offset);
+                int pagedWanted = (int)Math.Min(count, pagedRemaining);
+                byte[] pagedData = pagedWanted == 0 ? [] : new byte[pagedWanted];
+                int pagedRead = pagedWanted > 0 ? ReadRange(paged!.Stream, offset, pagedData, ct) : 0;
+                bool pagedAtEnd = offset + pagedWanted >= pagedEntry.Length || pagedRead < pagedWanted;
+                return new(pagedEntry.RelativePath, pagedSnapshot!, offset, pagedEntry.Length,
+                    pagedRead == pagedWanted ? pagedData : pagedData[..pagedRead], pagedAtEnd);
+            }
+        }
         using var reader = QueryReader.Open(this, ct, out var manifest);
         var snapshot = CaptureSnapshot(manifest, reader.Source);
         var entry = RequireFile(manifest, path);
@@ -249,15 +265,29 @@ public sealed partial class LogicalWorkspace
         WorkspaceQuerySnapshot? pinned, string parameters, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (ExecutionRoot == null)
+        {
+            using var paged = store.TryPagedOpenFile(Head, Branch, path, pinned, "line",
+                static _ => true, ct, out var pagedSnapshot, out var pagedEntry);
+            if (paged != null)
+                return ScanLines(paged.Stream, path, pagedEntry!, pagedSnapshot!, startLine, maxLines, maxBytes,
+                    resumeOffset, parameters, ct);
+        }
         using var reader = QueryReader.Open(this, ct, out var manifest);
         var snapshot = CaptureSnapshot(manifest, reader.Source);
         if (pinned != null) RequireSameSnapshot(pinned, snapshot, "line");
         var entry = RequireFile(manifest, path);
+        using var stream = reader.Open(entry);
+        return ScanLines(stream, path, entry, snapshot, startLine, maxLines, maxBytes, resumeOffset, parameters, ct);
+    }
+
+    private static WorkspaceLinePage ScanLines(Stream stream, string path, TreeEntry entry, WorkspaceQuerySnapshot snapshot,
+        int startLine, int maxLines, int maxBytes, long? resumeOffset, string parameters, CancellationToken ct)
+    {
         var lines = new List<WorkspaceTextLine>();
         int number = startLine;
         long nextOffset = resumeOffset ?? 0;
         bool endOfStream = false, pending = false, pastEnd = false;
-        using (var stream = reader.Open(entry))
         using (var scanner = new LineScanner(stream, resumeOffset ?? 0, ct))
         {
             if (resumeOffset == null)
@@ -323,6 +353,9 @@ public sealed partial class LogicalWorkspace
         string parameters, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (ExecutionRoot == null &&
+            store.TryPagedListDirectoryPage(Head, Branch, directory, pageSize, afterPath, pinned, parameters, ct, out var paged))
+            return paged!;
         var manifest = CurrentManifest(ct);
         var snapshot = CaptureSnapshot(manifest);
         if (pinned != null) RequireSameSnapshot(pinned, snapshot, "directory");
@@ -357,6 +390,10 @@ public sealed partial class LogicalWorkspace
         WorkspaceQuerySnapshot? pinned, string parameters, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (ExecutionRoot == null &&
+            store.TryPagedGlobPage(Head, Branch, request, filter, afterPath, pinned, parameters,
+                entry => GlobAllows(request, filter, entry), ct, out var paged))
+            return paged!;
         var manifest = CurrentManifest(ct);
         var snapshot = CaptureSnapshot(manifest);
         if (pinned != null) RequireSameSnapshot(pinned, snapshot, "glob");

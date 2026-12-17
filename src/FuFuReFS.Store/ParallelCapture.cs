@@ -114,7 +114,7 @@ public sealed partial class SnapshotStore
                     () =>
                     {
                         long start = scan == null ? 0 : Stopwatch.GetTimestamp();
-                        original = ReFS.HashFile(source, ct, out long bytes, HashBufferSize(entry.Length));
+                        original = ReFS.HashFile(source, ct, out long bytes, HashBufferSize(entry.Length), readAhead: false);
                         scan?.Hashed(start, bytes);
                         if (bytes != entry.Length) throw new IOException("Source length changed during scan: " + path);
                     },
@@ -123,7 +123,7 @@ public sealed partial class SnapshotStore
                         using var meter = store.Measure(StorePhase.Save);
                         using var copier = new ReFS.ManifestCopyWorker(cluster, options);
                         var worker = meter == null ? null : new FileMeter();
-                        try { staged = CopyAndHash(root, destination, item, copier, worker, ct); }
+                        try { staged = CopyAndHash(root, destination, item, copier, worker, ct, readAhead: false); }
                         finally { meter?.AddWorker(worker!); }
                     });
             }

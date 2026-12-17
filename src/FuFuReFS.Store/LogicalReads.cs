@@ -18,7 +18,10 @@ public sealed partial class LogicalWorkspace
     /// <summary>List immediate entries in ordinal path order. The empty string denotes the root.</summary>
     public IReadOnlyList<TreeEntry> ListDirectory(string path = "")
     {
-        var children = Manifest().ChildrenOf(path == "" ? "" : ReFS.CheckedRelative(path));
+        Check();
+        string normalized = path == "" ? "" : ReFS.CheckedRelative(path);
+        if (store.TryPagedListDirectory(Head, normalized, default, out var paged)) return paged;
+        var children = Manifest().ChildrenOf(normalized);
         return children?.Values.ToArray() ?? throw new DirectoryNotFoundException(path);
     }
 
@@ -28,6 +31,7 @@ public sealed partial class LogicalWorkspace
         Check();
         ct.ThrowIfCancellationRequested();
         var filter = new PathSelection([pattern], []);
+        if (store.TryPagedGlob(Head, pattern, filter, ct, out var paged)) return paged;
         var matches = new List<TreeEntry>();
         foreach (var entry in Manifest().Entries)
         {
