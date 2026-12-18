@@ -7,7 +7,9 @@ internal static class RangeChecks
     internal static void Run(string root, bool native)
     {
         var source = Directory.CreateDirectory(Path.Combine(root, "source")).FullName;
-        int block = native ? checked((int)ReFS.Probe(source).ClusterBytes) : 4096;
+        var caps = ReFS.Probe(source);
+        bool nativeRange = native || (OperatingSystem.IsLinux() && caps.SupportsBlockCloning && caps.ClusterBytes > 0);
+        int block = nativeRange ? checked((int)caps.ClusterBytes) : 4096;
         var original = new byte[block * 5 + 7];
         var random = new Random(20261216);
         random.NextBytes(original);
@@ -16,7 +18,7 @@ internal static class RangeChecks
         var db = SnapshotStore.Open(Path.Combine(root, "store"), new()
         {
             CollectTimings = true, CompactEvery = 4,
-            CloneOptions = new() { Mode = native ? CloneMode.RequireBlockClone : CloneMode.PhysicalCopy }
+            CloneOptions = new() { Mode = nativeRange ? CloneMode.RequireBlockClone : CloneMode.PhysicalCopy }
         });
         var seed = db.Initialize("main", source);
         using var view = db.CreateLogicalWorkspace("test", seed);
@@ -31,12 +33,10 @@ internal static class RangeChecks
             Array.Fill(value, (byte)13);
             Require(batch.Commit().Published, "publish");
             var save = db.TakeTimings().Single(t => t.Phase == StorePhase.Save);
-            // A batch splices by staging a new payload in SnapshotStore.WriteRecipe, which duplicates
-            // aligned source spans on Windows only: ChangePayload.cs keeps the cluster at 0 elsewhere and
-            // Native.CloneRanges is FSCTL_DUPLICATE_EXTENTS_TO_FILE. FICLONE and clonefile share whole
-            // files and cannot rebuild a splice out of source slices plus literal bytes, so Linux and
-            // macOS write the staged payload bytewise even on a clone-capable volume.
-            long cloned = native && OperatingSystem.IsWindows() ? (long)expectedBlocks * block : 0;
+            // A batch splices by staging a new payload in SnapshotStore.WriteRecipe, duplicating aligned
+            // source spans via FSCTL_DUPLICATE_EXTENTS_TO_FILE(_EX) on Windows and FICLONERANGE on Linux.
+            // macOS clonefile shares whole files only, so macOS still writes spliced spans bytewise.
+            long cloned = nativeRange && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) ? (long)expectedBlocks * block : 0;
             Require(save.ClonedBytes == cloned && save.CopiedBytes == expected.Length - cloned &&
                 save.HashedBytes == original.Length + expected.Length, $"byte accounting at offset {offset}: {save}");
             using var stream = SnapshotStore.Open(db.Root).OpenRead(view.Head, "final");
@@ -85,9 +85,48 @@ internal static class RangeChecks
         catch (InvalidDataException) { Require(db.Head("main") == seed, "corruption rejected"); }
         Require(!Directory.EnumerateDirectories(Path.Combine(db.Root, "generations"), "*.building").Any(), "failure cleanup");
         Console.WriteLine("PASS Range edits, aligned and shifted spans, alias isolation, removed-byte corruption");
+        LargeSpliceCheck(Path.Combine(root, "large-splice"), nativeRange, block);
         TextAndReads(Path.Combine(root, "reads"), native);
         LinkGuards(Path.Combine(root, "links"));
         LogicalBranches(Path.Combine(root, "branches"));
+    }
+
+    private static void LargeSpliceCheck(string root, bool native, int block)
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "source")).FullName;
+        int len = 9 * 1024 * 1024 + 13; // >= 8 MiB exercises WriteLargeSplice on both Windows ReFS and Linux FICLONERANGE.
+        var original = new byte[len];
+        new Random(20261218).NextBytes(original);
+        File.WriteAllBytes(Path.Combine(source, "big.bin"), original);
+        var db = SnapshotStore.Open(Path.Combine(root, "store"), new()
+        {
+            CollectTimings = true,
+            CloneOptions = new() { Mode = native ? CloneMode.RequireBlockClone : CloneMode.PhysicalCopy }
+        });
+        var seed = db.Initialize("main", source);
+        using var view = db.CreateLogicalWorkspace("work", seed);
+        db.TakeTimings();
+        byte[] patch = [0xDE, 0xAD, 0xBE, 0xEF];
+        int patchOffset = 4 * 1024 * 1024 + 5;
+        using (var batch = view.BeginChanges())
+        {
+            batch.ReplaceRange("big.bin", patchOffset, patch.Length, patch);
+            Require(batch.Commit().Published, "large splice publish");
+        }
+        var save = db.TakeTimings().Single(t => t.Phase == StorePhase.Save);
+        long tailStart = patchOffset + patch.Length;
+        long tailLeading = (block - tailStart % block) % block;
+        long tailRem = (len - tailStart) - tailLeading;
+        long expectedExact = native && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+            ? (patchOffset - patchOffset % block) + (tailRem - tailRem % block)
+            : 0;
+        Require(save.ClonedBytes == expectedExact && save.CopiedBytes == len - expectedExact,
+            $"large splice cloned accounting (expected={expectedExact}, actual={save.ClonedBytes}, block={block})");
+        var expected = (byte[])original.Clone();
+        patch.CopyTo(expected, patchOffset);
+        using var read = SnapshotStore.Open(db.Root).OpenRead(view.Head, "big.bin");
+        Require(SHA256.HashData(read).AsSpan().SequenceEqual(SHA256.HashData(expected)), "large splice verified bytes");
+        Console.WriteLine("PASS Large >=8 MiB splice via native range cloning");
     }
 
     private static void TextAndReads(string root, bool native)

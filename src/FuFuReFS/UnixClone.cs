@@ -206,13 +206,13 @@ public static partial class ReFS
         }
     }
 
-    private static bool IsLinuxCloneFallback(int errno) =>
+    internal static bool IsLinuxCloneFallback(int errno) =>
         errno is UnixEperm or UnixEintr or UnixExdev or UnixEinval or UnixEnotty or UnixEtxtbsy or LinuxEnosys or LinuxEopnotsupp;
 
     private static bool IsDarwinCloneFallback(int errno) =>
         errno is UnixEperm or UnixEintr or UnixExdev or UnixEinval or UnixEnotty or DarwinEnotsup or DarwinEnosys or DarwinEopnotsupp;
 
-    private static Exception CloneFailure(int errno, string source, string destination, bool linux)
+    internal static Exception CloneFailure(int errno, string source, string destination, bool linux)
     {
         string detail = new Win32Exception(errno).Message;
         string message = $"Cannot clone '{source}' to '{destination}': {detail} (errno {errno}).";

@@ -9,6 +9,7 @@ try
 {
     UnixCloneChecks.Run(tmp.CreateSubdirectory("unix-clone"));
     FidelityChecks.Run(tmp.CreateSubdirectory("fidelity"));
+    RefsAdvancedChecks.RunPortable(tmp.CreateSubdirectory("refs-advanced"));
     Portable(tmp);
     FeatureChecks.Basics(tmp.CreateSubdirectory("features"));
     FeatureChecks.Manifest(tmp.CreateSubdirectory("manifest"));
@@ -25,6 +26,7 @@ try
         {
             FidelityChecks.Run(real.CreateSubdirectory("fidelity"));
             NativeClones(real, tmp, caps, args.Contains("--quota"));
+            RefsAdvancedChecks.RunNative(real.CreateSubdirectory("refs-advanced"), tmp, caps);
             FeatureChecks.Tracked(real.CreateSubdirectory("mirror"), true);
             FeatureChecks.Storage(real.CreateSubdirectory("storage"));
             FeatureChecks.Scale(real.CreateSubdirectory("scale"), true);

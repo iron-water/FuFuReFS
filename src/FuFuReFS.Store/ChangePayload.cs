@@ -194,10 +194,12 @@ public sealed partial class SnapshotStore
         using var resultHash = literalDigest == null ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
         using var original = recipe.Source == null ? null : OpenOwner(recipe.Source);
         using var originalHash = original == null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        uint cluster = original == null || !OperatingSystem.IsWindows() ? 0 : ReFS.ClusterForTree(Root, stage, Options.CloneOptions.Mode);
+        bool canRangeClone = OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
+        uint cluster = original == null || !canRangeClone ? 0 : ReFS.ClusterForTree(Root, stage, Options.CloneOptions.Mode);
         if (cluster != 0 && item.Entry.Length >= cluster)
         {
-            if (recipe.Source!.Attributes.HasFlag(FileAttributes.SparseFile)) Native.TrySetSparse(output.SafeFileHandle);
+            if (OperatingSystem.IsWindows() && recipe.Source!.Attributes.HasFlag(FileAttributes.SparseFile))
+                Native.TrySetSparse(output.SafeFileHandle);
             output.SetLength(item.Entry.Length);
         }
         long cloned = 0;
@@ -247,15 +249,13 @@ public sealed partial class SnapshotStore
                     long aligned = remainingBytes - remainingBytes % cluster;
                     if (aligned > 0)
                     {
-                        try
-                        {
-                            Native.CloneRanges(original.SafeFileHandle, output.SafeFileHandle, aligned, ct,
-                                original.Position, output.Position);
-                        }
-                        catch (Win32Exception e) when (Options.CloneOptions.Mode == CloneMode.Auto && e.NativeErrorCode is 1 or 17 or 50 or 347)
+                        output.Flush();
+                        if (!TryCloneSpliceRange(original.SafeFileHandle, output.SafeFileHandle,
+                                original.Position, output.Position, aligned, item.Entry.Length,
+                                allowIntegritySync: cloned == 0 && output.Position == 0,
+                                recipe.Source!.Path, dest, ref fallbacks, ct))
                         {
                             // Overwrite the whole attempted span, including any successfully mapped prefix.
-                            if (e.NativeErrorCode == 347) fallbacks++;
                             aligned = 0;
                         }
                         Consume(aligned, keep: true, copy: false);
@@ -333,10 +333,12 @@ public sealed partial class SnapshotStore
         using var original = OpenOwner(source);
         if (original.Length != source.Entry.Length)
             throw new InvalidDataException("Damaged splice source: " + source.Path);
-        uint cluster = OperatingSystem.IsWindows() ? ReFS.ClusterForTree(Root, stage, Options.CloneOptions.Mode) : 0;
+        uint cluster = OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
+            ? ReFS.ClusterForTree(Root, stage, Options.CloneOptions.Mode) : 0;
         if (cluster != 0 && item.Entry.Length >= cluster)
         {
-            if (source.Attributes.HasFlag(FileAttributes.SparseFile)) Native.TrySetSparse(output.SafeFileHandle);
+            if (OperatingSystem.IsWindows() && source.Attributes.HasFlag(FileAttributes.SparseFile))
+                Native.TrySetSparse(output.SafeFileHandle);
             output.SetLength(item.Entry.Length);
         }
         long cloned = 0, srcCursor = 0;
@@ -386,14 +388,12 @@ public sealed partial class SnapshotStore
                     long aligned = remainingBytes - remainingBytes % cluster;
                     if (aligned > 0)
                     {
-                        try
+                        output.Flush();
+                        if (!TryCloneSpliceRange(original.SafeFileHandle, output.SafeFileHandle,
+                                original.Position, output.Position, aligned, item.Entry.Length,
+                                allowIntegritySync: cloned == 0 && output.Position == 0,
+                                source.Path, item.Path, ref fallbacks, ct))
                         {
-                            Native.CloneRanges(original.SafeFileHandle, output.SafeFileHandle, aligned, ct,
-                                original.Position, output.Position);
-                        }
-                        catch (Win32Exception e) when (Options.CloneOptions.Mode == CloneMode.Auto && e.NativeErrorCode is 1 or 17 or 50 or 347)
-                        {
-                            if (e.NativeErrorCode == 347) fallbacks++;
                             aligned = 0;
                         }
                         original.Position += aligned;
@@ -451,6 +451,54 @@ public sealed partial class SnapshotStore
             File.SetAttributes(output.SafeFileHandle, flags);
         }
         return item with { Entry = item.Entry with { Sha256 = actual } };
+    }
+
+    private bool TryCloneSpliceRange(Microsoft.Win32.SafeHandles.SafeFileHandle source,
+        Microsoft.Win32.SafeHandles.SafeFileHandle destination, long sourceOffset, long destinationOffset,
+        long aligned, long totalOutputLength, bool allowIntegritySync, string sourceName, string destName,
+        ref int fallbacks, CancellationToken ct)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                Native.CloneRanges(source, destination, aligned, ct, sourceOffset, destinationOffset,
+                    atomicSource: Options.CloneOptions.AtomicSourceClone,
+                    flushSource: Options.CloneOptions.FlushSourceBeforeClone);
+                return true;
+            }
+            catch (Win32Exception e) when (allowIntegritySync && e.NativeErrorCode is 50 or 87 &&
+                                           Native.TrySyncIntegrityInformation(source, destination))
+            {
+                Native.SetEndOfFile(destination, totalOutputLength);
+                try
+                {
+                    Native.CloneRanges(source, destination, aligned, ct, sourceOffset, destinationOffset,
+                        atomicSource: Options.CloneOptions.AtomicSourceClone,
+                        flushSource: Options.CloneOptions.FlushSourceBeforeClone);
+                    return true;
+                }
+                catch (Win32Exception retry) when (Options.CloneOptions.Mode == CloneMode.Auto && retry.NativeErrorCode is 1 or 17 or 50 or 87 or 347)
+                {
+                    if (retry.NativeErrorCode == 347) fallbacks++;
+                    return false;
+                }
+            }
+            catch (Win32Exception e) when (Options.CloneOptions.Mode == CloneMode.Auto && e.NativeErrorCode is 1 or 17 or 50 or 87 or 347)
+            {
+                if (e.NativeErrorCode == 347) fallbacks++;
+                return false;
+            }
+        }
+        if (OperatingSystem.IsLinux())
+        {
+            if (Native.TryCloneRangeLinux(source, destination, sourceOffset, destinationOffset, aligned, out int errno))
+                return true;
+            if (Options.CloneOptions.Mode == CloneMode.Auto && ReFS.IsLinuxCloneFallback(errno))
+                return false;
+            throw ReFS.CloneFailure(errno, sourceName, destName, linux: true);
+        }
+        return false;
     }
 
     private static void CopyBytes(FileStream input, FileStream output, byte[] buffer, long count, CancellationToken ct)

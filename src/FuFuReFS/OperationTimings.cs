@@ -65,6 +65,14 @@ public static partial class ReFS
         using var right = new FileStream(b, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
         if (left.Length != size || right.Length != size) return false;
         if (size == 0) return true;
+        // Same physical inode on the same volume is guaranteed byte-identical while both handles deny writers.
+        // Do NOT skip reads via FSCTL_GET_RETRIEVAL_POINTERS for distinct files: ReFS defers allocate-on-write
+        // until dirty cache pages flush, so an unflushed CoW edit still reports the old shared LCN.
+        if (OperatingSystem.IsWindows() &&
+            Native.TryFileIdentity(left.SafeFileHandle, out ulong leftVol) is Guid lid &&
+            Native.TryFileIdentity(right.SafeFileHandle, out ulong rightVol) is Guid rid &&
+            leftVol != 0 && leftVol == rightVol && lid == rid)
+            return true;
         int block = (int)Math.Min(size, 65536);
         var bytes = ArrayPool<byte>.Shared.Rent(block * 2);
         try

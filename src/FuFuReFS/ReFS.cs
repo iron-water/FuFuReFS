@@ -631,10 +631,37 @@ public static partial class ReFS
                 Native.SetEndOfFile(output, size);
                 try
                 {
-                    Native.CloneRanges(input, output, aligned, ct);
+                    Native.CloneRanges(input, output, aligned, ct,
+                        atomicSource: options.AtomicSourceClone, flushSource: options.FlushSourceBeforeClone);
                     cloned = aligned;
                 }
-                catch (Win32Exception e) when (options.Mode == CloneMode.Auto && e.NativeErrorCode is 1 or 17 or 50 or 347)
+                catch (Win32Exception e) when (e.NativeErrorCode is 50 or 87)
+                {
+                    // ReFS/WinBtrfs reject extent cloning with 50/87 when integrity stream settings differ.
+                    // Lazily sync integrity at zero size and retry once (zero overhead on normal files).
+                    bool synced = Native.TrySyncIntegrityInformation(input, output);
+                    if (synced)
+                    {
+                        Native.SetEndOfFile(output, size);
+                        try
+                        {
+                            Native.CloneRanges(input, output, aligned, ct,
+                                atomicSource: options.AtomicSourceClone, flushSource: options.FlushSourceBeforeClone);
+                            cloned = aligned;
+                        }
+                        catch (Win32Exception retry) when (options.Mode == CloneMode.Auto && retry.NativeErrorCode is 1 or 17 or 50 or 87 or 347)
+                        {
+                            Native.SetEndOfFile(output, 0);
+                            limit = retry.NativeErrorCode == 347 ? 1 : 0;
+                        }
+                    }
+                    else if (options.Mode == CloneMode.Auto)
+                    {
+                        Native.SetEndOfFile(output, 0);
+                    }
+                    else throw;
+                }
+                catch (Win32Exception e) when (options.Mode == CloneMode.Auto && e.NativeErrorCode is 1 or 17 or 347)
                 {
                     // Drop partial references before bytewise retry.
                     Native.SetEndOfFile(output, 0);
@@ -645,12 +672,20 @@ public static partial class ReFS
             {
                 using var copy = meter?.Time(Phase.PhysicalCopy);
                 EnsureBuffer(ref buffer, size - cloned, options.CopyBufferBytes);
-                if (cloned > 0)
+                if (cloned == 0 && isSparse && size >= LargeCopyPreallocThreshold &&
+                    Native.TryCopySparseWindows(input, output, size, buffer!, ct))
                 {
-                    Native.SeekBegin(input, cloned);
-                    Native.SeekBegin(output, cloned);
+                    // Preserved sparse holes on physical fallback without reading/writing zeroed holes.
                 }
-                CopyRemainingWindows(input, output, cloned, size, buffer!, ct);
+                else
+                {
+                    if (cloned > 0)
+                    {
+                        Native.SeekBegin(input, cloned);
+                        Native.SeekBegin(output, cloned);
+                    }
+                    CopyRemainingWindows(input, output, cloned, size, buffer!, ct);
+                }
             }
         }
         else if (!verifyExactSize && hintSize < Math.Min(InitialWorkerBufferBytes, options.CopyBufferBytes))
@@ -699,9 +734,17 @@ public static partial class ReFS
         else
         {
             using var copy = meter?.Time(Phase.PhysicalCopy);
-            if (size >= LargeCopyPreallocThreshold) Native.TrySetAllocationSize(output, size);
             EnsureBuffer(ref buffer, size, options.CopyBufferBytes);
-            CopyRemainingWindows(input, output, 0, size, buffer!, ct);
+            if (isSparse && size >= LargeCopyPreallocThreshold &&
+                Native.TryCopySparseWindows(input, output, size, buffer!, ct))
+            {
+                // Preserved sparse holes on physical copy without materializing unallocated zeros.
+            }
+            else
+            {
+                if (size >= LargeCopyPreallocThreshold) Native.TrySetAllocationSize(output, size);
+                CopyRemainingWindows(input, output, 0, size, buffer!, ct);
+            }
         }
 
         if (restoreTime)
