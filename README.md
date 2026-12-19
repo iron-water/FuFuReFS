@@ -150,4 +150,4 @@ Pass `-- --refs R:\` on Windows (where `R:\` is an existing directory on a real 
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under [APACHE2.0NC-1.0](LICENSE) — Apache 2.0 terms with an Anthropic exclusion (https://github.com/tacticodotai/apache2.0nc).

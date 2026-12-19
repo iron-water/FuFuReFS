@@ -6,7 +6,7 @@
     <Version>0.2.0</Version>
     <Authors>iron-water</Authors>
     <Description>Local versioned workspace snapshots, incremental checkpoints and branch publication on top of FuFuReFS.</Description>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/iron-water/FuFuReFS</RepositoryUrl>
   </PropertyGroup>

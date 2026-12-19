@@ -155,4 +155,4 @@ dotnet run --project tests/FuFuReFS.Store.Tests --no-build -c Release -- --refs 
 
 ## 开源许可
 
-基于 [MIT License](LICENSE) 开源。
+基于 [APACHE2.0NC-1.0](LICENSE) 开源（Apache 2.0 条款 + 排除 Anthropic 使用，见 https://github.com/tacticodotai/apache2.0nc）。
